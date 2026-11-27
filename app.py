@@ -257,6 +257,8 @@ def estado():
         "renuncias": set(),   # RFC de quien renuncia a horas de otras áreas
         "capturas": {},       # RFC -> {actuales, solicitadas, conserva}
         "saltados": {},       # id de clave -> [RFC que se pasaron por alto]
+        "atendidos": set(),   # RFC cuyo turno ya se cerró (modo por asesor)
+        "rfc_actual": "",     # a quién se está atendiendo (modo por asesor)
         "aviso": "",          # mensaje para mostrar una vez, después de recargar
     })
 
@@ -388,8 +390,20 @@ st.markdown('<p class="titulo">Asignación de horas</p>'
             '<div class="proceso">Incremento de horas %s</div>' % anio,
             unsafe_allow_html=True)
 
-t_asig, t_prel, t_datos, t_sal = st.tabs(
-    ["ASIGNAR HORAS", "Prelación", "Datos", "Salidas"])
+def _faltan_datos(fila):
+    cap = estado()["capturas"].get(fila["rfc"], {})
+    return (("actuales" not in cap or "solicitadas" not in cap)
+            and (vacio(fila["horas_solicitadas"]) or fila["horas_derivadas"])) or (
+        all(k not in cap for k in ("anios_lic", "anios_mae", "anios_doc"))
+        and all(vacio(v) for v in nucleo.anios_por_grado(fila).values()))
+
+
+_pendientes = sum(1 for _, r in pre.iterrows() if _faltan_datos(r))
+t_asig, t_prel, t_datos, t_sal = st.tabs([
+    "1 · ASIGNAR HORAS",
+    "2 · Prelación",
+    "3 · Datos (%d por revisar)" % _pendientes if _pendientes else "3 · Datos",
+    "4 · Salidas"])
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +458,7 @@ def alerta_perfil(persona, fila_clave):
     perfil de formación académica del artículo 13. No bloquea: la prelación se
     respeta tal como viene del archivo y la decisión es de la Comisión."""
     cat = fila_clave["_cat"]
-    como, texto = nucleo.cumple_formacion(persona, cat)
+    como, texto = nucleo.cumple_formacion(persona, cat, estado()["capturas"])
     if como == "cumple":
         st.caption("✓ Cubre el perfil del artículo 13 para %s. %s" % (corto(cat), texto))
     elif como == "no":
@@ -483,22 +497,355 @@ def registrar(conv, fila_clave, persona, horas, extra_nota=""):
 # PESTAÑA 1 · ASIGNAR HORAS
 # ---------------------------------------------------------------------------
 
-with t_asig:
-    if estado()["aviso"]:
-        st.success(estado()["aviso"])
-        estado()["aviso"] = ""
+# ---------------------------------------------------------------------------
+# Piezas que comparten los dos modos de la mesa
+# ---------------------------------------------------------------------------
 
+def pedir_quitar(indice):
+    """No se borra de inmediato: primero se pregunta con nombre y horas."""
+    st.session_state["confirmar_quitar"] = indice
+    st.rerun()
+
+
+def confirmar_quitar():
+    i = st.session_state.get("confirmar_quitar")
+    if i is None:
+        return
+    if not (0 <= i < len(estado()["asignaciones"])):
+        st.session_state["confirmar_quitar"] = None
+        return
+    a = estado()["asignaciones"][i]
+    st.warning("¿Seguro que quieres quitarle **%d horas** de la clave **%s** "
+               "a **%s**? La convocatoria es %s."
+               % (a["hrs"], a["clave"], a["nombre"], a["convocatoria"]))
+    c1, c2, _ = st.columns([1.3, 1, 3])
+    if c1.button("Sí, quitar esas horas", type="primary", **ANCHO):
+        fuera = estado()["asignaciones"].pop(i)
+        estado()["atendidos"].discard(fuera["rfc"])
+        st.session_state["confirmar_quitar"] = None
+        avisar("Se devolvieron %d horas a la clave %s." % (fuera["hrs"], fuera["clave"]))
+    if c2.button("No, dejarlo así", **ANCHO):
+        st.session_state["confirmar_quitar"] = None
+        st.rerun()
+
+
+def editor_de_ficha(p, abierto=False):
+    """Capturar horas, años de titulación y renuncia sin salir de la mesa."""
+    cap = estado()["capturas"].get(p["rfc"], {})
+    with st.expander("Corregir los datos de este asesor (horas, titulación, renuncia)",
+                     expanded=abierto):
+        c = st.columns(5)
+        n_act = c[0].number_input("Horas que tiene hoy", 0, 60,
+                                  int(cap.get("actuales", entero(p["horas_actuales"]))),
+                                  key="ed_act_" + p["rfc"])
+        n_sol = c[1].number_input("Horas que solicitó", 0, TOPE_PROCESO,
+                                  int(cap.get("solicitadas", TOPE_PROCESO)),
+                                  key="ed_sol_" + p["rfc"])
+        grados = {}
+        for i, (campo, etq) in enumerate((("anios_lic", "Años de licenciatura"),
+                                          ("anios_mae", "Años de maestría"),
+                                          ("anios_doc", "Años de doctorado")), start=2):
+            v = cap.get(campo, p[campo])
+            grados[campo] = c[i].number_input(
+                etq, min_value=0, max_value=60,
+                value=None if vacio(v) else int(v), step=1,
+                key="ed_%s_%s" % (campo, p["rfc"]))
+        st.caption("En los años de titulación, vacío = no acreditó ese grado. "
+                   "Un 0 significa que sí lo posee y se tituló este año.")
+
+        renuncia = st.checkbox("Renuncia a sus horas de otras áreas para no pasar "
+                               "de %d" % TOPE_TOTAL,
+                               value=p["rfc"] in estado()["renuncias"],
+                               key="ed_ren_" + p["rfc"])
+        conserva = n_act
+        if renuncia:
+            conserva = st.number_input("¿Con cuántas horas se queda?", 0, TOPE_TOTAL,
+                                       int(cap.get("conserva", n_act)),
+                                       key="ed_cons_" + p["rfc"])
+        if st.button("Guardar y recalcular su cupo", key="ed_btn_" + p["rfc"]):
+            guardado = {"actuales": float(n_act), "solicitadas": float(n_sol)}
+            for campo, v in grados.items():
+                guardado[campo] = None if v is None else float(v)
+            estado()["capturas"].setdefault(p["rfc"], {}).update(guardado)
+            if renuncia:
+                estado()["renuncias"].add(p["rfc"])
+                estado()["capturas"][p["rfc"]]["conserva"] = float(conserva)
+            else:
+                estado()["renuncias"].discard(p["rfc"])
+                estado()["capturas"][p["rfc"]].pop("conserva", None)
+            avisar("Datos actualizados.")
+
+
+def lista_de_asignadas(filtro=None, titulo="Asignado hasta ahora", marca="a"):
+    filas = [(i, a) for i, a in enumerate(estado()["asignaciones"])
+             if filtro is None or filtro(a)]
+    st.subheader(titulo)
+    if not filas:
+        st.caption("Todavía nada.")
+        return
+    for i, a in filas:
+        c1, c2 = st.columns([8, 1])
+        c1.markdown('<div class="tarjeta"><b>%s</b> · %d horas<br>'
+                    '<span>Lugar %d · clave %s · %s · %s</span></div>'
+                    % (a["nombre"], a["hrs"], a["prelacion"], a["clave"],
+                       corto(a["categoria"]), a["convocatoria"]),
+                    unsafe_allow_html=True)
+        if c2.button("Quitar", key="q_%s_%d" % (marca, i), **ANCHO):
+            pedir_quitar(i)
+
+
+# ---------------------------------------------------------------------------
+# MODO B · por asesor: llamas al lugar 1 y él escoge de lo que le sirve
+# ---------------------------------------------------------------------------
+
+def asesor_en_turno():
+    """El RFC que se está atendiendo. Si no hay, el primer lugar con cupo que
+    no se haya cerrado todavía."""
+    rfcs = list(pre["rfc"])
+    actual = estado().get("rfc_actual")
+    if actual in rfcs:
+        return actual
+    for _, r in pre.iterrows():
+        if r["rfc"] not in estado()["atendidos"] and cupo(r)[0] > 0:
+            estado()["rfc_actual"] = r["rfc"]
+            return r["rfc"]
+    estado()["rfc_actual"] = rfcs[0]
+    return rfcs[0]
+
+
+def siguiente_pendiente(rfc):
+    """El siguiente lugar hacia abajo que todavía puede tomar horas."""
+    rfcs = list(pre["rfc"])
+    i = rfcs.index(rfc) if rfc in rfcs else -1
+    for j in range(i + 1, len(rfcs)):
+        fila = pre.iloc[j]
+        if fila["rfc"] not in estado()["atendidos"] and cupo(fila)[0] > 0:
+            return fila
+    return None
+
+
+def mesa_por_asesor():
+    rfcs = list(pre["rfc"])
+    rfc = asesor_en_turno()
+    i = rfcs.index(rfc)
+
+    def etiqueta(r):
+        fila = pre[pre["rfc"] == r].iloc[0]
+        lleva = asignado_rfc(r)
+        resta = cupo(fila)[0]
+        if r in estado()["atendidos"]:
+            est = "turno cerrado · %d hrs" % lleva
+        elif lleva and resta:
+            est = "lleva %d, puede tomar %d más" % (lleva, resta)
+        elif lleva:
+            est = "completo con %d hrs" % lleva
+        elif resta:
+            est = "puede tomar hasta %d" % resta
+        else:
+            est = "sin cupo"
+        return "Lugar %d · %s  —  %s" % (int(fila["prelacion"]), fila["nombre"], est)
+
+    c1, c2, c3 = st.columns([1, 4, 1])
+    if c1.button("⬅ Anterior", disabled=(i == 0), **ANCHO):
+        estado()["rfc_actual"] = rfcs[i - 1]
+        st.rerun()
+    elegido = c2.selectbox("Asesor en turno", rfcs, index=i, format_func=etiqueta,
+                           label_visibility="collapsed")
+    if elegido != rfc:
+        estado()["rfc_actual"] = elegido
+        st.rerun()
+    if c3.button("Siguiente ➔", disabled=(i >= len(rfcs) - 1), **ANCHO):
+        estado()["rfc_actual"] = rfcs[i + 1]
+        st.rerun()
+
+    p = pre.iloc[i]
+    actuales, solicitadas, renuncia = nucleo.datos_efectivos(
+        p, estado()["capturas"], estado()["renuncias"])
+    lleva = asignado_rfc(p["rfc"])
+    resta, nota = cupo(p)
+    cerrado = p["rfc"] in estado()["atendidos"]
+    techo = nucleo.alcanza_hasta(p, estado()["capturas"])
+
+    renglones = [
+        "<b>%s</b>%s · perfil del artículo 13 hasta <b>%s</b>" % (
+            corto(p["categoria"]),
+            "" if vacio(p["puntaje"]) else " · %s puntos" % p["puntaje"],
+            corto(techo) if techo else "sin dato"),
+        "Hoy tiene <b>%s</b> horas%s · solicitó <b>%s</b> · ya le asignaste <b>%d</b>" % (
+            "sin dato" if vacio(actuales) else entero(actuales),
+            (" (%s)" % p["ostenta"]) if p["ostenta"] else "",
+            "sin dato" if vacio(solicitadas) else entero(solicitadas), lleva),
+    ]
+    if renuncia:
+        renglones.append("Renunció a sus horas de otras áreas")
+
+    st.markdown('<div class="ficha">'
+                '<div class="ficha-cinta">Turno · lugar %d de la prelación</div>'
+                '<div class="ficha-nombre">%s</div>'
+                '<div class="ficha-datos">%s</div>'
+                '<div class="ficha-cupo">%s</div>'
+                '</div>' % (int(p["prelacion"]), p["nombre"], "<br>".join(renglones),
+                            "Turno cerrado" if cerrado else
+                            ("Le faltan %d horas por tomar" % resta if resta
+                             else "Ya no puede tomar más horas")),
+                unsafe_allow_html=True)
+
+    if nota:
+        st.markdown('<div class="nota-cat">⚠ %s.</div>' % nota, unsafe_allow_html=True)
+    editor_de_ficha(p, abierto=bool(nota))
+
+    if lleva:
+        lista_de_asignadas(lambda a: a["rfc"] == p["rfc"],
+                           "Lo que ya tomó en este concurso", marca="mio")
+
+    c1, c2 = st.columns(2)
+    if cerrado:
+        if c1.button("Reabrir el turno de este asesor", **ANCHO):
+            estado()["atendidos"].discard(p["rfc"])
+            avisar("Turno reabierto.")
+    else:
+        etq = ("Terminar su turno y llamar al siguiente ➔" if lleva
+               else "No toma horas · pasar al siguiente ➔")
+        if c1.button(etq, type="primary" if resta == 0 else "secondary", **ANCHO):
+            estado()["atendidos"].add(p["rfc"])
+            sig = siguiente_pendiente(p["rfc"])
+            if sig is not None:
+                estado()["rfc_actual"] = sig["rfc"]
+                avisar("Turno cerrado. Ahora en pantalla: lugar %d."
+                       % int(sig["prelacion"]))
+            else:
+                avisar("Turno cerrado. Ya no queda nadie con cupo hacia abajo.")
+
+    if cerrado:
+        st.info("Este turno está cerrado. Reábrelo arriba o avanza al siguiente.")
+        return
+    if resta <= 0:
+        st.success("Ya no le caben más horas en este concurso.")
+        return
+
+    st.divider()
+    st.subheader("Qué puedes ofrecerle · necesita hasta %d horas" % resta)
+
+    opciones = []
+    for _, r in vac.iterrows():
+        libre = libres_de(r["_id"], r["_hrs"])
+        if libre <= 0:
+            continue
+        como, detalle = nucleo.cumple_formacion(p, r["_cat"], estado()["capturas"])
+        opciones.append({"r": r, "libre": libre, "cat": corto(r["_cat"]),
+                         "como": como, "detalle": detalle})
+    if not opciones:
+        st.success("Ya no quedan horas libres en ninguna convocatoria.")
+        return
+
+    f1, f2, f3 = st.columns([1.5, 1.5, 2])
+    carga = f1.selectbox(
+        "Horas de la clave", ["todas", "exactas", "parte", "menores"],
+        format_func=lambda x: {
+            "todas": "Todas",
+            "exactas": "Justo %d horas libres" % resta,
+            "parte": "De %d o más (se parten)" % resta,
+            "menores": "De %d o menos" % resta}[x])
+    cats = list(dict.fromkeys(o["cat"] for o in opciones))
+    perfil = f2.selectbox(
+        "Categoría", ["cubre"] + cats + ["todas"],
+        format_func=lambda x: {"cubre": "Solo las que sí cubre su perfil",
+                               "todas": "Todas, incluso las que no cubre"}.get(
+                                   x, "Solo %s" % x))
+    texto = f3.text_input("Buscar", "", placeholder="Folio, escuela, clave o CCT…",
+                          label_visibility="collapsed")
+
+    def pasa(o):
+        if perfil == "cubre" and o["como"] == "no":
+            return False
+        if perfil not in ("cubre", "todas") and o["cat"] != perfil:
+            return False
+        if carga == "exactas" and o["libre"] != resta:
+            return False
+        if carga == "parte" and o["libre"] < resta:
+            return False
+        if carga == "menores" and o["libre"] > resta:
+            return False
+        if texto.strip():
+            r = o["r"]
+            bolsa = " ".join([r["_conv"], r["_clave"], o["cat"], r["_escuela"],
+                              r["_cct"], r["_sustituido"]]).lower()
+            if texto.strip().lower() not in bolsa:
+                return False
+        return True
+
+    vistas = [o for o in opciones if pasa(o)]
+    # Primero lo que sí cubre; dentro de eso, lo que encaja exacto.
+    vistas.sort(key=lambda o: (o["como"] == "no", abs(o["libre"] - resta)))
+    if not vistas:
+        st.warning("Ninguna clave coincide con esos filtros. Prueba con "
+                   "«Todas» en horas de la clave.")
+        return
+
+    TOPE_TARJETAS = 20
+    if len(vistas) > TOPE_TARJETAS:
+        st.caption("Hay %d claves que le sirven; se muestran las %d que mejor "
+                   "encajan. Usa el buscador para acotar."
+                   % (len(vistas), TOPE_TARJETAS))
+        vistas = vistas[:TOPE_TARJETAS]
+
+    for o in vistas:
+        r, libre = o["r"], o["libre"]
+        dar = int(min(libre, resta))
+        if o["como"] == "no":
+            sello = "🚫 No cubre el perfil para %s" % o["cat"]
+        elif o["como"] == "cumple":
+            sello = "✓ Cubre el perfil · %s" % o["cat"]
+        else:
+            sello = "⚠ Perfil sin revisar · %s" % o["cat"]
+        encaje = ("🎯 encaja exacto" if libre == resta
+                  else "✂️ toma %d y sobran %d para otro" % (dar, libre - dar)
+                  if libre > resta
+                  else "🧩 toma %d y le faltarían %d en otra clave" % (libre, resta - libre))
+        detalles = " · ".join(x for x in (r["_escuela"], r["_cct"],
+                                          ("vacante de " + r["_sustituido"])
+                                          if r["_sustituido"] else "") if x)
+
+        ci, cn, cb = st.columns([4.5, 1, 1.6])
+        ci.markdown('<div class="tarjeta"><b>%s</b> · clave %s<br>'
+                    '<span>%s</span><br><span>%s · %d de %d horas libres · %s</span>'
+                    '</div>' % (r["_conv"], r["_clave"],
+                                detalles or "sin datos de escuela en el archivo",
+                                sello, libre, int(r["_hrs"]), encaje),
+                    unsafe_allow_html=True)
+        k = "dar_%s_%s" % (r["_id"], p["rfc"])
+        if k in st.session_state and not (1 <= st.session_state[k] <= dar):
+            st.session_state[k] = dar
+        horas = cn.number_input("Horas", 1, dar, dar, 1, key=k)
+        if cb.button("Asignar %d" % horas, key="b_" + k,
+                     type="secondary" if o["como"] == "no" else "primary", **ANCHO):
+            if o["como"] == "no":
+                st.session_state["confirmar_sin_perfil"] = (r["_id"], p["rfc"], horas)
+                st.rerun()
+            registrar(r["_conv"], r, p, horas)
+
+    pend = st.session_state.get("confirmar_sin_perfil")
+    if pend:
+        id_c, rfc_c, hrs_c = pend
+        fila = vac[vac["_id"] == id_c].iloc[0]
+        st.error("**%s no cubre el perfil del artículo 13 para horas de %s.** "
+                 "Asignárselas queda a criterio de la Comisión y hay que "
+                 "justificarlo en el acta." % (p["nombre"], corto(fila["_cat"])))
+        c1, c2, _ = st.columns([1.6, 1, 3])
+        if c1.button("Aun así, asignar %d horas" % hrs_c, type="primary", **ANCHO):
+            st.session_state["confirmar_sin_perfil"] = None
+            registrar(fila["_conv"], fila, p, hrs_c)
+        if c2.button("Cancelar", key="cancel_perfil", **ANCHO):
+            st.session_state["confirmar_sin_perfil"] = None
+            st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# MODO A · por convocatoria: vas plaza por plaza y la app dice a quién le toca
+# ---------------------------------------------------------------------------
+
+def mesa_por_convocatoria():
     resumen = resumen_convocatorias()
-    total_ofertado = int(vac["_hrs"].sum())
-    total_asignado = sum(a["hrs"] for a in estado()["asignaciones"])
-    agotadas = sum(1 for r in resumen if r["libres"] == 0)
-
-    st.progress(total_asignado / total_ofertado if total_ofertado else 0.0,
-                text="**%d de %d horas asignadas** · %d de %d convocatorias "
-                     "terminadas" % (total_asignado, total_ofertado,
-                                     agotadas, len(resumen)))
-
-    # ---------------- Paso 1: la convocatoria ----------------
     paso(1, "¿Qué convocatoria vas a asignar?")
 
     c1, c2 = st.columns([3, 2])
@@ -514,16 +861,9 @@ with t_asig:
 
     visibles = [r for r in resumen
                 if coincide(r) and not (ocultar and r["libres"] == 0)]
-
     if not visibles:
-        if total_asignado and agotadas == len(resumen):
-            st.success("Todas las convocatorias quedaron terminadas. "
-                       "Pasa a la pestaña **Salidas** para descargar el cierre.")
-        elif busca.strip():
-            st.warning("Ninguna convocatoria coincide con «%s»." % busca)
-        else:
-            st.info("No hay convocatorias que mostrar con este filtro.")
-        st.stop()
+        st.info("No hay convocatorias que mostrar con este filtro.")
+        return
 
     etiquetas = {}
     for r in visibles:
@@ -538,11 +878,8 @@ with t_asig:
         etiquetas[r["conv"]] = "%s  %s  —  %s%s" % (marca, r["conv"], detalle, extra)
 
     folios = [r["conv"] for r in visibles]
-    # Si la convocatoria elegida desapareció del filtro (porque se terminó),
-    # se brinca sola a la siguiente pendiente en lugar de dar error.
     if st.session_state.get("sel_conv") not in folios:
         st.session_state["sel_conv"] = folios[0]
-
     with st.container(height=min(260, 56 + 36 * len(folios)), border=True):
         conv = st.radio("Convocatoria", folios, key="sel_conv",
                         format_func=lambda f: etiquetas[f],
@@ -556,7 +893,6 @@ with t_asig:
                    or "Sin datos de la vacante en el archivo"),
                 unsafe_allow_html=True)
 
-    # ---------------- Paso 2: la clave ----------------
     claves = list(sub["_id"])
     etiq_clave = {}
     for _, r in sub.iterrows():
@@ -574,59 +910,58 @@ with t_asig:
         k = "sel_clave_%s" % conv
         if st.session_state.get(k) not in claves:
             st.session_state[k] = next(
-                (c for c in claves if libres_de(c, sub[sub["_id"] == c].iloc[0]["_hrs"]) > 0),
-                claves[0])
+                (c for c in claves
+                 if libres_de(c, sub[sub["_id"] == c].iloc[0]["_hrs"]) > 0), claves[0])
         id_clave = st.radio("Clave", claves, key=k,
                             format_func=lambda i: etiq_clave[i],
-                            label_visibility="collapsed", horizontal=False)
+                            label_visibility="collapsed")
 
     fila_clave = sub[sub["_id"] == id_clave].iloc[0]
     libre_clave = libres_de(id_clave, fila_clave["_hrs"])
 
-    # ---------------- Paso 3: a quién le toca ----------------
     paso(3, "¿A quién le toca?")
-    st.caption("El orden es el del archivo de prelación. La alerta de perfil "
-               "revisa el requisito 1 del artículo 13, Formación Académica; los "
-               "años de experiencia docente y el desempeño previo en la categoría "
-               "anterior no vienen en el archivo y los verifica la Comisión.")
+    st.caption("El orden es el del archivo de prelación. La alerta de perfil revisa "
+               "el requisito 1 del artículo 13, Formación Académica; la experiencia "
+               "docente y el desempeño previo los verifica la Comisión.")
 
     if libre_clave <= 0:
-        st.success("Esta clave ya está completa. Elige otra clave arriba o la "
-                   "siguiente convocatoria.")
-    else:
-        lista = cola_de(id_clave)
-        turno = next((x for x in lista if x["cupo"] > 0 and not x["saltado"]), None)
+        st.success("Esta clave ya está completa. Elige otra arriba.")
+        lista_de_asignadas(lambda a: a["convocatoria"] == conv,
+                           "Asignado en esta convocatoria", marca="conv")
+        return
 
-        if turno is None:
-            st.warning("Ya no queda nadie con cupo para esta clave: todos los que "
-                       "podían tomar horas o ya las tomaron, o se pasaron por alto.")
-            if estado()["saltados"].get(id_clave):
-                if st.button("Regresar a la lista completa (deshacer los que pasé por alto)"):
-                    estado()["saltados"].pop(id_clave, None)
-                    avisar("Se restableció la lista completa para esta clave.")
-        else:
-            p = turno["p"]
-            actuales, solicitadas, renuncia = nucleo.datos_efectivos(
-                p, estado()["capturas"], estado()["renuncias"])
-            ya = asignado_rfc(p["rfc"])
-            tope = int(min(libre_clave, turno["cupo"]))
+    lista = cola_de(id_clave)
+    turno = next((x for x in lista if x["cupo"] > 0 and not x["saltado"]), None)
+    if turno is None:
+        st.warning("Ya no queda nadie con cupo para esta clave.")
+        if estado()["saltados"].get(id_clave) and st.button(
+                "Regresar a la lista completa en esta clave"):
+            estado()["saltados"].pop(id_clave, None)
+            avisar("Lista restablecida para esta clave.")
+        lista_de_asignadas(lambda a: a["convocatoria"] == conv,
+                           "Asignado en esta convocatoria", marca="conv")
+        return
 
-            renglones = [
-                "<b>%s</b>%s" % (corto(p["categoria"]),
-                                 "" if vacio(p["puntaje"]) else
-                                 " · %s puntos" % p["puntaje"]),
-                "Hoy tiene <b>%s</b> horas%s · solicitó <b>%s</b>" % (
-                    "sin dato" if vacio(actuales) else entero(actuales),
-                    (" (%s)" % p["ostenta"]) if p["ostenta"] else "",
-                    "sin dato" if vacio(solicitadas) else entero(solicitadas)),
-            ]
-            if ya:
-                renglones.append("Ya lleva <b>%d</b> horas asignadas en este concurso" % ya)
-            if renuncia:
-                renglones.append("Renunció a sus horas de otras áreas")
+    p = turno["p"]
+    actuales, solicitadas, renuncia = nucleo.datos_efectivos(
+        p, estado()["capturas"], estado()["renuncias"])
+    ya = asignado_rfc(p["rfc"])
+    tope = int(min(libre_clave, turno["cupo"]))
 
-            st.markdown(
-                '<div class="ficha">'
+    renglones = [
+        "<b>%s</b>%s" % (corto(p["categoria"]),
+                         "" if vacio(p["puntaje"]) else " · %s puntos" % p["puntaje"]),
+        "Hoy tiene <b>%s</b> horas%s · solicitó <b>%s</b>" % (
+            "sin dato" if vacio(actuales) else entero(actuales),
+            (" (%s)" % p["ostenta"]) if p["ostenta"] else "",
+            "sin dato" if vacio(solicitadas) else entero(solicitadas)),
+    ]
+    if ya:
+        renglones.append("Ya lleva <b>%d</b> horas asignadas en este concurso" % ya)
+    if renuncia:
+        renglones.append("Renunció a sus horas de otras áreas")
+
+    st.markdown('<div class="ficha">'
                 '<div class="ficha-cinta">Le toca al lugar %d de la prelación</div>'
                 '<div class="ficha-nombre">%s</div>'
                 '<div class="ficha-datos">%s</div>'
@@ -635,101 +970,95 @@ with t_asig:
                             "<br>".join(renglones), tope),
                 unsafe_allow_html=True)
 
-            if turno["nota"]:
-                st.markdown('<div class="nota-cat">⚠ %s. Revísalo en la pestaña '
-                            '<b>Datos</b> antes de asignar.</div>' % turno["nota"],
-                            unsafe_allow_html=True)
-            alerta_perfil(p, fila_clave)
+    if turno["nota"]:
+        st.markdown('<div class="nota-cat">⚠ %s.</div>' % turno["nota"],
+                    unsafe_allow_html=True)
+    alerta_perfil(p, fila_clave)
+    editor_de_ficha(p, abierto=bool(turno["nota"]))
 
-            k_hrs = "hrs_%s_%s" % (id_clave, p["rfc"])
-            if k_hrs in st.session_state and not (1 <= st.session_state[k_hrs] <= tope):
-                st.session_state[k_hrs] = tope        # evita quedarse fuera de rango
-            c1, c2, c3 = st.columns([1, 2, 2])
-            horas = c1.number_input("Horas", 1, tope, tope, 1, key=k_hrs)
-            if c2.button("✅  Asignar %d horas" % horas, type="primary",
-                         **ANCHO):
-                registrar(conv, fila_clave, p, horas)
-            if c3.button("⏭  Pasar al siguiente de la lista", **ANCHO,
-                         help="Úsalo cuando el asesor no acepta estas horas. "
-                              "Queda registrado y se puede deshacer."):
-                estado()["saltados"].setdefault(id_clave, []).append(p["rfc"])
-                avisar("Se pasó por alto a %s en esta clave." % p["nombre"])
+    k_hrs = "hrs_%s_%s" % (id_clave, p["rfc"])
+    if k_hrs in st.session_state and not (1 <= st.session_state[k_hrs] <= tope):
+        st.session_state[k_hrs] = tope
+    c1, c2, c3 = st.columns([1, 2, 2])
+    horas = c1.number_input("Horas", 1, tope, tope, 1, key=k_hrs)
+    if c2.button("✅  Asignar %d horas" % horas, type="primary", **ANCHO):
+        registrar(conv, fila_clave, p, horas)
+    if c3.button("⏭  Pasar al siguiente de la lista", **ANCHO,
+                 help="Úsalo cuando el asesor no acepta estas horas."):
+        estado()["saltados"].setdefault(id_clave, []).append(p["rfc"])
+        avisar("Se pasó por alto a %s en esta clave." % p["nombre"])
 
-            saltados = estado()["saltados"].get(id_clave, [])
-            if saltados:
-                nombres = {r["p"]["rfc"]: r["p"]["nombre"] for r in lista}
-                c1, c2 = st.columns([3, 1])
-                c1.caption("Pasados por alto en esta clave: "
-                           + ", ".join(nombres.get(x, x) for x in saltados))
-                if c2.button("↩ Deshacer el último", **ANCHO):
-                    estado()["saltados"][id_clave].pop()
-                    avisar("Se regresó a la lista al último asesor que se pasó por alto.")
+    saltados = estado()["saltados"].get(id_clave, [])
+    if saltados:
+        nombres = {r["p"]["rfc"]: r["p"]["nombre"] for r in lista}
+        c1, c2 = st.columns([3, 1])
+        c1.caption("Pasados por alto en esta clave: "
+                   + ", ".join(nombres.get(x, x) for x in saltados))
+        if c2.button("↩ Deshacer el último", **ANCHO):
+            estado()["saltados"][id_clave].pop()
+            avisar("Se regresó a la lista al último que se pasó por alto.")
 
-            with st.expander("Asignar a otro asesor, fuera del orden de la prelación"):
-                st.caption("La lista está en orden de prelación. Úsala solo cuando "
-                           "haya razón para no seguir el turno; la razón se anota "
-                           "en el acta, no aquí.")
-                elegibles = [x for x in lista if x["cupo"] > 0]
-                if not elegibles:
-                    st.caption("Nadie tiene cupo en este momento.")
-                else:
-                    i = st.selectbox(
-                        "Asesor", range(len(elegibles)),
-                        format_func=lambda j: "%d.  %s  —  puede tomar %d hrs%s" % (
-                            int(elegibles[j]["p"]["prelacion"]),
-                            elegibles[j]["p"]["nombre"],
-                            min(libre_clave, elegibles[j]["cupo"]),
-                            "  (pasado por alto)" if elegibles[j]["saltado"] else ""),
-                        key="otro_%s" % id_clave)
-                    otro = elegibles[i]
-                    if otro["p"]["rfc"] != p["rfc"]:   # no repetir la alerta del turno
-                        alerta_perfil(otro["p"], fila_clave)
-                    tope_otro = int(min(libre_clave, otro["cupo"]))
-                    c1, c2 = st.columns([1, 3])
-                    h2 = c1.number_input("Horas ", 1, tope_otro, tope_otro, 1,
-                                         key="hrs_otro_%s_%s" % (id_clave, otro["p"]["rfc"]))
-                    if c2.button("Asignar %d horas a %s" % (h2, otro["p"]["nombre"]),
-                                 **ANCHO):
-                        registrar(conv, fila_clave, otro["p"], h2,
-                                  " (fuera del orden de prelación)")
+    with st.expander("Asignar a otro asesor, fuera del orden de la prelación"):
+        st.caption("La lista está en orden de prelación. Úsala solo cuando haya "
+                   "razón para no seguir el turno; la razón se anota en el acta.")
+        elegibles = [x for x in lista if x["cupo"] > 0]
+        if not elegibles:
+            st.caption("Nadie tiene cupo en este momento.")
+        else:
+            i = st.selectbox("Asesor", range(len(elegibles)),
+                             format_func=lambda j: "%d.  %s  —  puede tomar %d hrs" % (
+                                 int(elegibles[j]["p"]["prelacion"]),
+                                 elegibles[j]["p"]["nombre"],
+                                 min(libre_clave, elegibles[j]["cupo"])),
+                             key="otro_%s" % id_clave)
+            otro = elegibles[i]
+            if otro["p"]["rfc"] != p["rfc"]:
+                alerta_perfil(otro["p"], fila_clave)
+            tope_otro = int(min(libre_clave, otro["cupo"]))
+            c1, c2 = st.columns([1, 3])
+            h2 = c1.number_input("Horas ", 1, tope_otro, tope_otro, 1,
+                                 key="hrs_otro_%s_%s" % (id_clave, otro["p"]["rfc"]))
+            if c2.button("Asignar %d horas a %s" % (h2, otro["p"]["nombre"]), **ANCHO):
+                registrar(conv, fila_clave, otro["p"], h2,
+                          " (fuera del orden de prelación)")
 
-    # ---------------- Lo asignado ----------------
     st.divider()
-    de_esta = [(i, a) for i, a in enumerate(estado()["asignaciones"])
-               if a["convocatoria"] == conv]
-    c1, c2 = st.columns([3, 1])
-    c1.subheader("Asignado en esta convocatoria")
-    if estado()["asignaciones"] and c2.button("↩ Deshacer la última asignación",
-                                              **ANCHO):
-        fuera = estado()["asignaciones"].pop()
-        avisar("Se quitaron las %d horas de %s." % (fuera["hrs"], fuera["nombre"]))
+    lista_de_asignadas(lambda a: a["convocatoria"] == conv,
+                       "Asignado en esta convocatoria", marca="conv")
 
-    if not de_esta:
-        st.caption("Todavía nada en esta convocatoria.")
-    for i, a in de_esta:
-        c1, c2 = st.columns([8, 1])
-        c1.markdown('<div class="tarjeta"><b>%s</b> · %d horas<br>'
-                    '<span>Lugar %d de la prelación · clave %s · %s</span></div>'
-                    % (a["nombre"], a["hrs"], a["prelacion"], a["clave"],
-                       corto(a["categoria"])), unsafe_allow_html=True)
-        if c2.button("Quitar", key="q_%d" % i, **ANCHO):
-            estado()["asignaciones"].pop(i)
-            avisar("Se quitaron las %d horas de %s." % (a["hrs"], a["nombre"]))
+
+with t_asig:
+    if estado()["aviso"]:
+        st.success(estado()["aviso"])
+        estado()["aviso"] = ""
+    confirmar_quitar()
+
+    total_ofertado = int(vac["_hrs"].sum())
+    total_asignado = sum(a["hrs"] for a in estado()["asignaciones"])
+    st.progress(total_asignado / total_ofertado if total_ofertado else 0.0,
+                text="**%d de %d horas asignadas**" % (total_asignado, total_ofertado))
+
+    # Las dos formas de trabajar la mesa, en la misma app y sobre el mismo
+    # avance: lo que asignes en una se ve en la otra.
+    modo = st.radio(
+        "Cómo quieres trabajar", ["convocatoria", "asesor"], horizontal=True,
+        key="modo_mesa",
+        format_func=lambda m: {
+            "convocatoria": "Por convocatoria — vas plaza por plaza y la app dice a quién le toca",
+            "asesor": "Por asesor — llamas al lugar 1 y escoge de lo que le sirve"}[m])
+
+    if modo == "convocatoria":
+        mesa_por_convocatoria()
+    else:
+        mesa_por_asesor()
 
     if estado()["asignaciones"]:
-        with st.expander("Ver todo lo asignado en el proceso (%d registros)"
-                         % len(estado()["asignaciones"])):
-            st.dataframe(pd.DataFrame([{
-                "Lugar": a["prelacion"], "Asesor": a["nombre"],
-                "Convocatoria": a["convocatoria"], "Clave": a["clave"],
-                "Categoría": corto(a["categoria"]), "Horas": a["hrs"],
-            } for a in estado()["asignaciones"]]).sort_values("Lugar"),
-                **ANCHO, hide_index=True)
+        with st.expander("Ver y corregir todo lo asignado en el proceso "
+                         "(%d registros)" % len(estado()["asignaciones"])):
+            st.caption("Aquí sale todo, de cualquier convocatoria. Es el lugar "
+                       "para quitar algo que ya no está en pantalla.")
+            lista_de_asignadas(None, "Todas las asignaciones", marca="todo")
 
-
-# ---------------------------------------------------------------------------
-# PESTAÑA 2 · Prelación
-# ---------------------------------------------------------------------------
 
 with t_prel:
     if bool(pre["orden_del_archivo"].iloc[0]):
@@ -755,7 +1084,8 @@ with t_prel:
             "Asignadas": ya,
             "Puede tomar": c,
             # Informativo: la categoría más alta cuyo perfil cubre (art. 13).
-            "Perfil alcanza": nucleo.alcanza_hasta(r).replace("HORAS DE ", "") or "sin dato",
+            "Perfil alcanza": nucleo.alcanza_hasta(
+                r, estado()["capturas"]).replace("HORAS DE ", "") or "sin dato",
             "Renuncia": "sí" if renuncia else "",
             "Situación": nota,
         })
@@ -823,33 +1153,52 @@ with t_datos:
                    "autorrelleno de Excel)." % (corregidos, anio))
 
     st.subheader("Datos que el archivo de prelación no trae")
-    st.caption("Sin estos números el cupo se calcula con supuestos. Captúralos "
-               "contra el expediente; no se guardan en ningún lado al cerrar.")
+    st.caption("Sin estos números el cupo se calcula con supuestos y el perfil "
+               "del artículo 13 no se puede revisar. Captúralos contra el "
+               "expediente; se conservan en la sesión y en el respaldo JSON.")
+    st.caption("**En los años de titulación, déjalo vacío si no acreditó ese "
+               "grado.** Un 0 no es lo mismo: significa que sí lo posee y se "
+               "tituló este año, que es lo que pide el artículo 13 cuando dice "
+               "«poseer el grado».")
 
     pendientes = [r for _, r in pre.iterrows()
-                  if vacio(r["horas_solicitadas"]) or r["horas_derivadas"]]
+                  if vacio(r["horas_solicitadas"]) or r["horas_derivadas"]
+                  or all(vacio(v) for v in nucleo.anios_por_grado(r).values())]
     if not pendientes:
-        st.success("La prelación trae horas actuales y horas solicitadas de todos.")
+        st.success("La prelación trae horas y años de titulación de todos.")
     else:
+        CAMPOS = (("actuales", "cap_act_", "Horas que tiene hoy", 60),
+                  ("solicitadas", "cap_sol_", "Horas que solicitó", TOPE_PROCESO),
+                  ("anios_lic", "cap_lic_", "Años de licenciatura", 60),
+                  ("anios_mae", "cap_mae_", "Años de maestría", 60),
+                  ("anios_doc", "cap_doc_", "Años de doctorado", 60))
         for r in pendientes:
             cap = estado()["capturas"].get(r["rfc"], {})
-            listo = "actuales" in cap and "solicitadas" in cap
-            c1, c2, c3 = st.columns([3, 1, 1])
-            c1.write("%s**%s** · lugar %d · %s"
-                     % ("✅ " if listo else "", r["nombre"], int(r["prelacion"]),
-                        r["ostenta"] or "no ostenta categoría en el archivo"))
-            c2.number_input("Horas que tiene hoy", 0, 60,
-                            int(cap.get("actuales", entero(r["horas_actuales"]))),
-                            key="cap_act_" + r["rfc"])
-            c3.number_input("Horas que solicitó", 0, TOPE_PROCESO,
-                            int(cap.get("solicitadas", TOPE_PROCESO)),
-                            key="cap_sol_" + r["rfc"])
+            listo = all(k in cap for k, _, _, _ in CAMPOS)
+            st.markdown("%s**%s** · lugar %d · %s"
+                        % ("✅ " if listo else "", r["nombre"], int(r["prelacion"]),
+                           r["ostenta"] or "no ostenta categoría en el archivo"))
+            cols = st.columns(5)
+            for i, (campo, llave, etiqueta, tope) in enumerate(CAMPOS):
+                if campo == "actuales":
+                    valor = int(cap.get("actuales", entero(r["horas_actuales"])))
+                elif campo == "solicitadas":
+                    valor = int(cap.get("solicitadas", TOPE_PROCESO))
+                else:
+                    # None deja la casilla vacía: no acreditó ese grado.
+                    v = cap.get(campo, r[campo])
+                    valor = None if vacio(v) else int(v)
+                cols[i].number_input(etiqueta, min_value=0, max_value=tope,
+                                     value=valor, step=1, key=llave + r["rfc"])
+            st.divider()
+
         if st.button("Guardar estos datos y usarlos en el cupo", type="primary"):
             for r in pendientes:
-                estado()["capturas"].setdefault(r["rfc"], {}).update({
-                    "actuales": float(st.session_state["cap_act_" + r["rfc"]]),
-                    "solicitadas": float(st.session_state["cap_sol_" + r["rfc"]]),
-                })
+                guardado = {}
+                for campo, llave, _, _ in CAMPOS:
+                    v = st.session_state.get(llave + r["rfc"])
+                    guardado[campo] = None if v is None else float(v)
+                estado()["capturas"].setdefault(r["rfc"], {}).update(guardado)
             st.rerun()
 
     with st.expander("Ver la tabla de formación académica del artículo 13"):
@@ -993,7 +1342,8 @@ def cadena_de_asignacion():
         acumulado[a["id_clave"]] = acumulado.get(a["id_clave"], 0) + a["hrs"]
         p = ficha.get(a["rfc"])
         perfil = ("" if (p is None or v is None)
-                  else ESTADO_PERFIL[nucleo.cumple_formacion(p, v["_cat"])[0]])
+                  else ESTADO_PERFIL[nucleo.cumple_formacion(
+                      p, v["_cat"], estado()["capturas"])[0]])
         cadena.append({
             "#": i,
             "Convocatoria": a["convocatoria"],
@@ -1109,7 +1459,9 @@ with t_sal:
         json.dumps({"asignaciones": estado()["asignaciones"],
                     "renuncias": sorted(estado()["renuncias"]),
                     "capturas": estado()["capturas"],
-                    "saltados": estado()["saltados"]},
+                    "saltados": estado()["saltados"],
+                    "atendidos": sorted(estado()["atendidos"]),
+                    "rfc_actual": estado().get("rfc_actual", "")},
                    ensure_ascii=False, indent=1).encode("utf-8"),
         "avance_%s.json" % anio, "application/json")
     respaldo = c2.file_uploader("Restaurar avance", type="json",
@@ -1120,6 +1472,8 @@ with t_sal:
         estado()["renuncias"] = set(datos.get("renuncias", []))
         estado()["saltados"] = datos.get("saltados", {})
         estado()["capturas"] = datos.get("capturas", {})
+        estado()["atendidos"] = set(datos.get("atendidos", []))
+        estado()["rfc_actual"] = datos.get("rfc_actual", "")
         # Respaldos de la versión anterior guardaban 'base_manual'.
         for rfc, v in (datos.get("base_manual") or {}).items():
             estado()["capturas"].setdefault(rfc, {})["actuales"] = float(v)

@@ -357,10 +357,14 @@ def categoria_normal(texto):
     return t
 
 
-def anios_por_grado(persona):
-    return {"licenciatura": persona["anios_lic"],
-            "maestria": persona["anios_mae"],
-            "doctorado": persona["anios_doc"]}
+def anios_por_grado(persona, capturas=None):
+    """Lo capturado a mano en la app gana sobre lo que trae el archivo. Un
+    valor guardado como None significa 'no acreditó ese grado', que no es lo
+    mismo que 0 años: 0 es 'posee el grado, titulado este año'."""
+    cap = (capturas or {}).get(persona["rfc"], {})
+    return {"licenciatura": cap.get("anios_lic", persona["anios_lic"]),
+            "maestria": cap.get("anios_mae", persona["anios_mae"]),
+            "doctorado": cap.get("anios_doc", persona["anios_doc"])}
 
 
 def requisito_legible(categoria):
@@ -375,16 +379,16 @@ def requisito_legible(categoria):
     return enlistar(partes, union="o")       # son alternativos: basta uno
 
 
-def trae_legible(persona):
+def trae_legible(persona, capturas=None):
     partes = []
     for g in ("licenciatura", "maestria", "doctorado"):
-        v = anios_por_grado(persona)[g]
+        v = anios_por_grado(persona, capturas)[g]
         if not vacio(v):
             partes.append("%s %d año(s)" % (ETIQUETA_GRADO[g], int(v)))
     return enlistar(partes) or "sin grados acreditados en el archivo"
 
 
-def cumple_formacion(persona, categoria):
+def cumple_formacion(persona, categoria, capturas=None):
     """¿Cubre el perfil de formación académica para esta categoría de horas?
 
     Devuelve (estado, texto) y NO decide nada: con esto la app pinta la alerta
@@ -404,10 +408,11 @@ def cumple_formacion(persona, categoria):
     if req is None:
         return "?", "La categoría «%s» no aparece en la tabla del artículo 13." % categoria
 
-    anios = anios_por_grado(persona)
-    if not persona.get("con_grados") or all(vacio(v) for v in anios.values()):
-        return "falta", ("El archivo de prelación no trae sus años de titulación, "
-                         "así que no se puede revisar el perfil del artículo 13.")
+    anios = anios_por_grado(persona, capturas)
+    if all(vacio(v) for v in anios.values()):
+        return "falta", ("No hay años de titulación para revisar el perfil del "
+                         "artículo 13: el archivo de prelación no los trae y "
+                         "todavía no se capturan en la pestaña Datos.")
 
     # Requisitos alternativos: basta cumplir uno de los tres renglones.
     for g in GRADOS:
@@ -417,15 +422,15 @@ def cumple_formacion(persona, categoria):
                                                                     int(anios[g])))
 
     return "no", ("Para %s el artículo 13 pide %s. Trae %s."
-                  % (cat, requisito_legible(cat), trae_legible(persona)))
+                  % (cat, requisito_legible(cat), trae_legible(persona, capturas)))
 
 
-def alcanza_hasta(persona):
+def alcanza_hasta(persona, capturas=None):
     """La categoría más alta cuyo perfil cubre la persona. Es informativo: se
     muestra en la pestaña de prelación, no altera el orden ni bloquea nada."""
     tope = ""
     for cat in CATEGORIAS:
-        if cumple_formacion(persona, cat)[0] == "cumple":
+        if cumple_formacion(persona, cat, capturas)[0] == "cumple":
             tope = cat
     return tope
 
