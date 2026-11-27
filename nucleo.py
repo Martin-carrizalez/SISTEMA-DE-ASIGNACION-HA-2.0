@@ -1,0 +1,493 @@
+# -*- coding: utf-8 -*-
+"""
+nucleo.py — lectura de los dos archivos del proceso y reglas de cupo.
+
+Aquí no se importa Streamlit a propósito: esta parte se puede probar sola, sin
+levantar la interfaz, que es donde se escondió el error del arranque.
+
+QUÉ SE ARREGLÓ, Y POR QUÉ ESTABA MAL
+    La prelación ya viene ordenada en el archivo que genera el módulo de
+    dictaminación (columna "Lugar"). La versión anterior la volvía a ordenar
+    por categoría —Titular C, luego B, luego A— y después por puntaje; como el
+    lugar 1 es Titular B, los siete Titular C se le brincaban encima y el
+    selector lo mostraba en la posición 8.
+    Ahora el archivo manda: si trae "Lugar", ese es el orden y no se recalcula
+    nada. Solo si el archivo no trae "Lugar" se ordena por puntaje de mayor a
+    menor, nunca por categoría.
+"""
+
+import io
+import re
+import unicodedata
+
+import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Reglas del concurso
+# ---------------------------------------------------------------------------
+
+TOPE_PROCESO = 15      # máximo de horas que un asesor puede tomar en este concurso
+TOPE_TOTAL = 48        # máximo de horas que puede tener un empleado en total
+
+VACIOS = ("", "nan", "none", "n/a", "na", "#n/a", "-", "--", "s/d", "sd",
+          "sin dato", "null")
+
+# Columnas de la prelación que son números y que pueden venir vacías.
+NUMERICAS = ("lugar", "horas_actuales", "horas_solicitadas", "puntaje",
+             "anios_lic", "anios_mae", "anios_doc")
+
+# De menor a mayor. El orden decide hasta qué categoría alcanza cada quien.
+CATEGORIAS = ["ASOCIADO A", "ASOCIADO B", "ASOCIADO C",
+              "TITULAR A", "TITULAR B", "TITULAR C"]
+
+# PERFIL DE FORMACIÓN ACADÉMICA — artículo 13, verificado contra el
+# ACUERDO SNTE-47 (hojas 2 a 5), categorías Asociado y Titular.
+#   Años de titulado que se piden por grado para poder TENER horas de cada
+#   categoría. Son requisitos ALTERNATIVOS: basta cumplir uno de los renglones.
+#   Un 0 significa "poseer el grado", sin años de antigüedad.
+#   El artículo no distingue si el grado es en educación o en otra área: dice
+#   "el título en alguna carrera profesional a nivel de licenciatura", "el grado
+#   de maestro", "el grado de doctor". Por eso son tres renglones y no seis.
+#   Asociado A y B no traen renglón de doctorado en el texto del Acuerdo; se
+#   deja tal cual está escrito y no se "completa" por lógica.
+#   El mismo artículo deja la vía de licenciatura como formación EQUIVALENTE,
+#   que opera en segunda instancia. Eso NO se programa: el orden de asignación
+#   es el del archivo de prelación y esta tabla solo dispara una alerta.
+PERFIL = {
+    "ASOCIADO A": {"maestria": 0, "licenciatura": 3},
+    "ASOCIADO B": {"maestria": 1, "licenciatura": 5},
+    "ASOCIADO C": {"doctorado": 0, "maestria": 3, "licenciatura": 7},
+    "TITULAR A":  {"doctorado": 1, "maestria": 5, "licenciatura": 9},
+    "TITULAR B":  {"doctorado": 1, "maestria": 7, "licenciatura": 11},
+    "TITULAR C":  {"doctorado": 3, "maestria": 9, "licenciatura": 14},
+}
+
+# La tabla NO reordena la prelación: el orden es el del archivo. El perfil solo
+# sirve para avisarle al operador cuando va a asignar horas de una categoría a
+# quien no cubre el perfil. La decisión sigue siendo de la Comisión.
+GRADOS = ("doctorado", "maestria", "licenciatura")
+
+ETIQUETA_GRADO = {"doctorado": "doctorado", "maestria": "maestría",
+                  "licenciatura": "licenciatura"}
+
+
+def vacio(v):
+    """True si la celda no trae dato.
+
+    Hay que preguntarlo así y no con 'is None': al armar el DataFrame, pandas
+    convierte los None de una columna numérica en NaN, y NaN no es None. Ese
+    detalle es el que hace que un cálculo salga 'nan' en pantalla.
+    """
+    return v is None or (isinstance(v, float) and v != v)
+
+
+def limpiar(v):
+    """Texto de una celda, sin dobles espacios y con los 's/d' como vacío."""
+    if v is None:
+        return ""
+    t = re.sub(r"\s+", " ", str(v)).strip()
+    return "" if t.lower() in VACIOS else t
+
+
+def numero(v, por_defecto=None):
+    """Número de una celda. Vacío, 's/d' o texto cuentan como sin dato."""
+    t = limpiar(v).replace(",", "")
+    if t == "":
+        return por_defecto
+    try:
+        return float(t)
+    except ValueError:
+        return por_defecto
+
+
+def horas_de_categorias(texto):
+    """Suma las horas que aparecen en 'Categorías que ostenta'.
+
+    'Titular A 12 · Titular B 3' -> 15.0 ;  '' -> 0.0 (no ostenta nada).
+    Sirve de respaldo cuando 'Horas actuales' viene vacío en el archivo.
+    """
+    t = limpiar(texto)
+    if t == "":
+        return 0.0
+    return float(sum(float(n) for n in re.findall(r"\d+(?:\.\d+)?", t)))
+
+
+def enlistar(xs, union="y"):
+    xs = [x for x in xs if x]
+    if not xs:
+        return ""
+    if len(xs) == 1:
+        return xs[0]
+    return ", ".join(xs[:-1]) + " %s " % union + xs[-1]
+
+
+def entero(v, por_defecto=0):
+    """Para pintar en pantalla: 15.0 -> '15' y el vacío -> por_defecto."""
+    return por_defecto if vacio(v) else int(v)
+
+
+# ---------------------------------------------------------------------------
+# Lectura de archivos: los módulos exportan .xlsx o .csv, se aceptan ambos
+# ---------------------------------------------------------------------------
+
+def _normaliza(nombre):
+    """'R.F.C.' -> 'r f c' ; 'Categoría mayor' -> 'categoria mayor'.
+
+    Quita acentos, puntos y guiones para reconocer la columna aunque cambie
+    la forma de escribirla entre un módulo y otro.
+    """
+    t = unicodedata.normalize("NFKD", str(nombre))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = t.lower().replace(".", " ").replace("_", " ").replace("-", " ")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def columna(df, *alias, **kw):
+    """Nombre real de la primera columna que coincida con alguno de los alias.
+
+    Primero busca coincidencia exacta con todos los alias y solo después por
+    prefijo; así 'Categoría mayor' gana sobre 'Categorías que ostenta' cuando
+    se pide la categoría, sin importar el orden de las columnas.
+    """
+    excluir = {c for c in (kw.get("excluir") or ()) if c}
+    mapa = {_normaliza(c): c for c in df.columns if c not in excluir}
+    for a in alias:
+        if a in mapa:
+            return mapa[a]
+    for a in alias:
+        for k, real in mapa.items():
+            if k.startswith(a):
+                return real
+    return None
+
+
+def _texto_de(df, *alias, **kw):
+    """Columna de texto ya limpia; si el archivo no la trae, devuelve vacíos."""
+    col = columna(df, *alias, **kw)
+    if col is None:
+        return pd.Series([""] * len(df), index=df.index)
+    return df[col].map(limpiar)
+
+
+def _leer_csv(contenido):
+    for codigo in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            # sep=None deja que pandas detecte si el separador es coma o punto y coma
+            return pd.read_csv(io.BytesIO(contenido), encoding=codigo,
+                               sep=None, engine="python")
+        except Exception:
+            continue
+    raise ValueError("No pude leer el archivo: no parece ni Excel ni CSV.")
+
+
+def leer_tabla(contenido, nombre=""):
+    """Lee .xlsx o .csv. La extensión solo decide por dónde empezar: si falla se
+    intenta el otro formato, para que un archivo mal nombrado no detenga todo."""
+    ext = (nombre or "").lower().rsplit(".", 1)[-1]
+    orden = ((_leer_csv, pd.read_excel) if ext in ("csv", "txt")
+             else (pd.read_excel, _leer_csv))
+    for leer in orden:
+        try:
+            df = leer(io.BytesIO(contenido)) if leer is pd.read_excel else leer(contenido)
+            if len(df.columns):
+                return df
+        except Exception:
+            continue
+    raise ValueError("No pude leer el archivo: no parece ni Excel ni CSV.")
+
+
+# ---------------------------------------------------------------------------
+# Vacancia
+# ---------------------------------------------------------------------------
+
+def cargar_vacancia(contenido, nombre, anio, formato_folio=""):
+    """Las columnas originales no se tocan, para que el Excel de vacancia libre
+    salga con los mismos encabezados del archivo de origen. Lo que la app
+    necesita se agrega en columnas auxiliares que empiezan con '_'."""
+    df = leer_tabla(contenido, nombre)
+    df.columns = [str(c).strip() for c in df.columns]
+    for c in df.columns:
+        df[c] = df[c].map(limpiar)
+
+    c_conv = columna(df, "convocatoria", "folio de convocatoria", "folio")
+    c_clave = columna(df, "clave", "clave presupuestal", "clave de la plaza")
+    c_hrs = columna(df, "hrs", "horas", "horas de la clave", "horas vacantes")
+    c_cat = columna(df, "categoria", "categoria de la clave", excluir=[c_clave])
+
+    faltan = [etq for etq, col in (("CONVOCATORIA", c_conv), ("Clave", c_clave),
+                                   ("hrs", c_hrs), ("Categoria", c_cat))
+              if col is None]
+    if faltan:
+        raise ValueError("Al archivo de vacancia le faltan columnas: %s.\n"
+                         "El archivo trae estas: %s"
+                         % (", ".join(faltan), ", ".join(map(str, df.columns))))
+
+    # El autorrelleno de Excel arrastró el año de algunos folios (/2027, /2028…).
+    df["_folio_origen"] = df[c_conv]
+    df[c_conv] = df[c_conv].str.replace(r"/\d{4}$", "/" + str(anio), regex=True)
+    if formato_folio:
+        def reformar(f):
+            m = re.search(r"[A-Za-z]+-(\d+)", f)
+            return formato_folio.format(n=m.group(1), anio=anio) if m else f
+        df[c_conv] = df[c_conv].map(reformar)
+
+    df["_conv"] = df[c_conv]
+    df["_clave"] = df[c_clave]
+    df["_cat"] = df[c_cat]
+    df["_hrs"] = df[c_hrs].map(lambda v: int(numero(v, 0)))
+    df["_hrs_col"] = c_hrs          # cómo se llama esa columna en el archivo original
+    df["_id"] = ["C%03d" % i for i in range(len(df))]   # un renglón = una clave
+
+    # Datos de la vacante que piden los dictámenes. Si el archivo no los trae,
+    # quedan en blanco y el marcador se nota en el Word.
+    df["_sustituido"] = _texto_de(df, "sustituido", "nombre del sustituido", "vacante de")
+    df["_motivo"] = _texto_de(df, "motivo baja", "motivo de baja", "motivo")
+    df["_rfc_sust"] = _texto_de(df, "rfc", "r f c")
+    df["_escuela"] = _texto_de(df, "escuela", "centro de trabajo", "plantel")
+    df["_cct"] = _texto_de(df, "cct", "clave del centro de trabajo")
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Prelación
+# ---------------------------------------------------------------------------
+
+def cargar_prelacion(contenido, nombre=""):
+    df = leer_tabla(contenido, nombre)
+    df.columns = [str(c).strip() for c in df.columns]
+
+    c_nom = columna(df, "nombre", "nombre del participante", "participante", "asesor")
+    if c_nom is None:
+        raise ValueError("Al archivo de prelación le falta la columna de nombre.\n"
+                         "El archivo trae estas: %s" % ", ".join(map(str, df.columns)))
+
+    c_lugar = columna(df, "lugar", "prelacion", "lugar de prelacion", "#")
+    c_rfc = columna(df, "rfc", "r f c")
+    c_folio = columna(df, "folio")
+    c_exp = columna(df, "no exp", "num exp", "numero de expediente", "expediente",
+                    excluir=[columna(df, "expediente valorado")])
+    c_cat = columna(df, "categoria mayor", "puesto", "categoria con mayor", "categoria")
+    c_ost = columna(df, "categorias que ostenta", "categorias", excluir=[c_cat])
+    c_act = columna(df, "horas actuales", "horas asesor", "horas de base", "horas que tiene")
+    c_sol = columna(df, "horas solicitadas", "horas que solicita", "horas pedidas")
+    c_pun = columna(df, "puntaje", "puntaje total", "total")
+    c_plaza = columna(df, "plaza", "clave actual", "clave presupuestal")
+    # Años de titulado por grado: con esto se revisa el artículo 13.
+    c_lic = columna(df, "anos de licenciatura", "anos licenciatura", "anos de lic")
+    c_mae = columna(df, "anos de maestria", "anos maestria", "anos de mae")
+    c_doc = columna(df, "anos de doctorado", "anos doctorado", "anos de doc")
+    c_tit = columna(df, "titulos y anos", "titulos")
+
+    gente = []
+    for i, (_, r) in enumerate(df.iterrows()):
+        nom = limpiar(r.get(c_nom))
+        if not nom:
+            continue
+
+        ostenta = limpiar(r.get(c_ost)) if c_ost else ""
+        actuales = numero(r.get(c_act)) if c_act else None
+        derivado = False
+        if actuales is None and c_ost is not None:
+            # Respaldo: las horas salen de 'Categorías que ostenta'. Si esa
+            # columna viene vacía es porque no ostenta categoría: 0 horas.
+            actuales = horas_de_categorias(ostenta)
+            derivado = True
+
+        gente.append({
+            "rfc": (limpiar(r.get(c_rfc)) if c_rfc else "")
+                   or (limpiar(r.get(c_folio)) if c_folio else "")
+                   or "P%03d" % i,
+            "nombre": nom,
+            "lugar": numero(r.get(c_lugar)) if c_lugar else None,
+            "folio": limpiar(r.get(c_folio)) if c_folio else "",
+            "expediente": limpiar(r.get(c_exp)) if c_exp else "",
+            "categoria": limpiar(r.get(c_cat)) if c_cat else "",
+            "ostenta": ostenta,
+            "horas_actuales": actuales,
+            "horas_derivadas": derivado,
+            "horas_solicitadas": numero(r.get(c_sol)) if c_sol else None,
+            "puntaje": numero(r.get(c_pun)) if c_pun else None,
+            "plaza": limpiar(r.get(c_plaza)) if c_plaza else "",
+            # Vacío = no acreditó ese grado. 0 = titulado este año.
+            "anios_lic": numero(r.get(c_lic)) if c_lic else None,
+            "anios_mae": numero(r.get(c_mae)) if c_mae else None,
+            "anios_doc": numero(r.get(c_doc)) if c_doc else None,
+            "titulos": limpiar(r.get(c_tit)) if c_tit else "",
+            "con_grados": bool(c_lic or c_mae or c_doc),
+            "con_puntaje": bool(c_pun),
+        })
+
+    if not gente:
+        raise ValueError("El archivo de prelación no trae ningún renglón con nombre.")
+
+    p = pd.DataFrame(gente)
+    # Se fuerzan a object para que lo que venía vacío siga siendo None y no NaN.
+    for c in NUMERICAS:
+        p[c] = pd.Series([None if vacio(v) else float(v) for v in p[c]],
+                         index=p.index, dtype=object)
+
+    # EL ORDEN. Si el archivo trae 'Lugar' completo y sin repetidos, ese es el
+    # orden y aquí no se recalcula nada: ya lo resolvió la dictaminación.
+    del_archivo = (c_lugar is not None
+                   and all(not vacio(v) for v in p["lugar"])
+                   and p["lugar"].is_unique)
+    if del_archivo:
+        p = p.sort_values("lugar")
+    else:
+        # Sin 'Lugar': de mayor a menor puntaje y quien no trae puntaje al
+        # final. Nunca por categoría, que es lo que rompía el orden.
+        p["_sin"] = [vacio(v) for v in p["puntaje"]]
+        p["_pun"] = [(-v if not vacio(v) else 0.0) for v in p["puntaje"]]
+        p = p.sort_values(["_sin", "_pun"]).drop(columns=["_sin", "_pun"])
+
+    p = p.reset_index(drop=True)
+    p["orden_del_archivo"] = del_archivo
+    p["prelacion"] = [int(l) if del_archivo else i + 1
+                      for i, l in enumerate(p["lugar"])]
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Formación académica: qué categoría de horas puede recibir cada asesor
+# ---------------------------------------------------------------------------
+
+def categoria_normal(texto):
+    """'HORAS DE TITULAR C' o 'Titular C' -> 'TITULAR C'."""
+    t = _normaliza(texto).upper().replace("HORAS DE ", "").strip()
+    return t
+
+
+def anios_por_grado(persona):
+    return {"licenciatura": persona["anios_lic"],
+            "maestria": persona["anios_mae"],
+            "doctorado": persona["anios_doc"]}
+
+
+def requisito_legible(categoria):
+    req = PERFIL.get(categoria_normal(categoria))
+    if not req:
+        return ""
+    partes = []
+    for g in GRADOS:
+        if g in req:
+            partes.append("%s%s" % (ETIQUETA_GRADO[g],
+                                    " con %d año(s)" % req[g] if req[g] else " (poseer el grado)"))
+    return enlistar(partes, union="o")       # son alternativos: basta uno
+
+
+def trae_legible(persona):
+    partes = []
+    for g in ("licenciatura", "maestria", "doctorado"):
+        v = anios_por_grado(persona)[g]
+        if not vacio(v):
+            partes.append("%s %d año(s)" % (ETIQUETA_GRADO[g], int(v)))
+    return enlistar(partes) or "sin grados acreditados en el archivo"
+
+
+def cumple_formacion(persona, categoria):
+    """¿Cubre el perfil de formación académica para esta categoría de horas?
+
+    Devuelve (estado, texto) y NO decide nada: con esto la app pinta la alerta
+    y el operador resuelve.
+      "cumple" cubre alguno de los tres renglones del artículo 13
+      "no"     no cubre ninguno -> alerta
+      "falta"  el archivo no trae sus años de titulación -> no se puede revisar
+      "?"      la categoría de la clave no está en la tabla del artículo 13
+
+    OJO: esto cubre el requisito 1 del artículo 13, Formación Académica, y nada
+    más. El mismo artículo pide además años de experiencia docente y desempeño
+    previo en la categoría anterior; esos datos no vienen en el archivo de
+    prelación y los verifica la Comisión.
+    """
+    cat = categoria_normal(categoria)
+    req = PERFIL.get(cat)
+    if req is None:
+        return "?", "La categoría «%s» no aparece en la tabla del artículo 13." % categoria
+
+    anios = anios_por_grado(persona)
+    if not persona.get("con_grados") or all(vacio(v) for v in anios.values()):
+        return "falta", ("El archivo de prelación no trae sus años de titulación, "
+                         "así que no se puede revisar el perfil del artículo 13.")
+
+    # Requisitos alternativos: basta cumplir uno de los tres renglones.
+    for g in GRADOS:
+        if g in req and not vacio(anios[g]) and anios[g] >= req[g]:
+            return "cumple", ("Posee el grado de %s." % ETIQUETA_GRADO[g] if not req[g]
+                              else "Cumple con %s de %d año(s)." % (ETIQUETA_GRADO[g],
+                                                                    int(anios[g])))
+
+    return "no", ("Para %s el artículo 13 pide %s. Trae %s."
+                  % (cat, requisito_legible(cat), trae_legible(persona)))
+
+
+def alcanza_hasta(persona):
+    """La categoría más alta cuyo perfil cubre la persona. Es informativo: se
+    muestra en la pestaña de prelación, no altera el orden ni bloquea nada."""
+    tope = ""
+    for cat in CATEGORIAS:
+        if cumple_formacion(persona, cat)[0] == "cumple":
+            tope = cat
+    return tope
+
+
+# ---------------------------------------------------------------------------
+# Cupo: cuántas horas puede tomar todavía un asesor
+# ---------------------------------------------------------------------------
+
+def datos_efectivos(persona, capturas=None, renuncias=None):
+    """Lo capturado a mano en la app gana sobre lo que trae el archivo."""
+    cap = (capturas or {}).get(persona["rfc"], {})
+    actuales = cap.get("actuales", persona["horas_actuales"])
+    solicitadas = cap.get("solicitadas", persona["horas_solicitadas"])
+    renuncia = persona["rfc"] in (renuncias or set())
+    if renuncia:
+        # Al renunciar a otras áreas conserva solo las horas que se capturaron.
+        actuales = cap.get("conserva", actuales)
+    return actuales, solicitadas, renuncia
+
+
+def cupo_de(persona, capturas=None, renuncias=None, asignado=0):
+    """Devuelve (cupo, nota). El cupo es el menor de tres techos:
+         · el tope del proceso (15 horas)
+         · lo que la persona solicitó en su expediente
+         · lo que le falta para llegar a 48 horas en total
+       menos lo que ya se le asignó en este concurso.
+    """
+    actuales, solicitadas, renuncia = datos_efectivos(persona, capturas, renuncias)
+
+    faltan = []
+    if vacio(actuales):
+        actuales = 0.0
+        faltan.append("sus horas actuales")
+    if vacio(solicitadas):
+        solicitadas = float(TOPE_PROCESO)
+        faltan.append("cuántas horas solicitó")
+
+    if actuales >= TOPE_TOTAL and not renuncia:
+        return 0, ("Ya tiene %d horas. Puede renunciar a las de otras áreas "
+                   "para incrementar." % TOPE_TOTAL)
+
+    cupo = int(min(TOPE_PROCESO, solicitadas, TOPE_TOTAL - actuales)) - int(asignado)
+
+    if faltan:
+        return max(0, cupo), "Falta capturar " + enlistar(faltan)
+    if cupo <= 0:
+        if asignado > 0:
+            return 0, "Ya tomó las %d horas que podía en este concurso" % int(asignado)
+        if solicitadas <= 0:
+            return 0, "No solicitó horas"
+        return 0, "Sin cupo"
+    return cupo, ""
+
+
+def tope_48_lo_limita(persona, capturas=None, renuncias=None):
+    """True si el tope de 48 horas le impide llegar a las 15 del proceso.
+
+    Con esto se arma la lista de quién puede renunciar a horas de otras áreas:
+    son los que traen tantas horas que ya no les caben las 15, aunque en su
+    solicitud hayan pedido menos justo por eso.
+    """
+    actuales, _, _ = datos_efectivos(persona, capturas, renuncias)
+    if vacio(actuales):
+        return False
+    return TOPE_TOTAL - actuales < TOPE_PROCESO

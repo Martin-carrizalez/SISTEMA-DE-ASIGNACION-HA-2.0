@@ -1,0 +1,21 @@
+# El repo es público: aquí no entra ningún dato del proceso.
+# Los archivos de vacancia y prelación se cargan en la app al momento,
+# y las plantillas de dictamen también. Ninguno vive en el repo.
+*.xlsx
+*.xls
+*.csv
+*.docx
+*.doc
+avance_*.json
+cadena_asignacion_*.xlsx
+vacancia_libre_*.xlsx
+
+# Las credenciales del administrador, nunca.
+.streamlit/secrets.toml
+secrets.toml
+
+# Basura de Python
+__pycache__/
+*.pyc
+.venv/
+venv/
