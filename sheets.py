@@ -98,7 +98,10 @@ class Enlace(object):
         h = self.pestana(*nombres)
         if h is None:
             raise LookupError("no encuentro la pestaña «%s» en la hoja" % nombres[0])
-        return h.get_all_values()
+        # Los números se piden SIN formato. Con formato llegan según el idioma
+        # de la hoja: en una configurada con coma decimal, un puntaje de 93.2
+        # llegaría como "93,2" y se leería como 932.
+        return h.get_all_values(value_render_option="UNFORMATTED_VALUE")
 
     # -- avance: un renglón por mesa, se sobrescribe --------------------
     def guardar_avance(self, mesa, datos):
