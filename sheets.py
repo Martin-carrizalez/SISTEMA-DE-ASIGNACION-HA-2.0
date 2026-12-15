@@ -48,7 +48,9 @@ ENCABEZADOS = {
                      "Categoría que ostenta", "Clave que ostenta",
                      "Horas que tenía", "Horas asignadas",
                      "Acumulado en la clave", "Libres en la clave",
-                     "Cubre el perfil (art. 13)"],
+                     "Cubre el perfil (art. 13)",
+                     # Lo que además pide el dictamen y no estaba arriba.
+                     "RFC del sustituido", "Puntaje", "Dictamen individual"],
 }
 
 
@@ -145,6 +147,14 @@ class Enlace(object):
         enc = ENCABEZADOS["asignaciones"]
         cuerpo = [[("" if r.get(c) is None else r.get(c, "")) for c in enc]
                   for r in renglones]
+        # Una pestaña creada con la versión anterior tiene menos columnas; si
+        # no se amplía, Google rechaza la escritura de las nuevas.
+        faltan_col = len(enc) - getattr(h, "col_count", len(enc))
+        faltan_ren = len(cuerpo) + 1 - getattr(h, "row_count", len(cuerpo) + 1)
+        if faltan_col > 0:
+            h.add_cols(faltan_col)
+        if faltan_ren > 0:
+            h.add_rows(faltan_ren)
         h.clear()
         h.update(values=[enc] + cuerpo, range_name="A1", value_input_option="RAW")
 

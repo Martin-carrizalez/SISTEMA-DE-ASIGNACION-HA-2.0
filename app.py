@@ -9,7 +9,7 @@ momento, se procesan en memoria y no se guardan en disco ni en el repositorio.
 Archivos del proyecto:
     app.py         esta interfaz
     nucleo.py      lectura de archivos y reglas de cupo (se prueba sin la interfaz)
-    docx_merge.py  motor de los dictámenes en Word (no cambió)
+    docx_merge.py  motor de los dictámenes en Word (acepta {{CAMPO}} y <<Campo>>)
     recursos/dfc_logo.png, recursos/dfc_leds.png
 
 La asignación está armada para que se opere sin saber de computación:
@@ -561,16 +561,23 @@ with st.sidebar:
 
     # Lo de los dictámenes solo existe para el administrador. El operador no ve
     # este bloque ni ninguna señal de que haya otra cuenta.
-    f_est = f_int = f_ind = None
+    # Las plantillas se suben aquí cada vez y no van en el repositorio: traen
+    # los nombres de quienes firman.
+    f_est = f_est_d = f_int = f_int_d = f_ind = None
     fecha_dict, prefijo, sufijo = date.today(), "D", "-DFC/%s" % anio
+    fecha_interno = date.today()
 
     if es_admin:
         st.header("Dictámenes")
         st.caption("Plantillas de Word")
-        f_est = st.file_uploader("Dictamen estatal", type="docx")
-        f_int = st.file_uploader("Dictamen interno", type="docx")
-        f_ind = st.file_uploader("Dictamen individual", type="docx")
-        fecha_dict = st.date_input("Fecha de los dictámenes", date.today())
+        f_est = st.file_uploader("Estatal · asignada", type="docx")
+        f_est_d = st.file_uploader("Estatal · desierta", type="docx")
+        f_int = st.file_uploader("Interno · asignada", type="docx")
+        f_int_d = st.file_uploader("Interno · desierta", type="docx")
+        f_ind = st.file_uploader("Individual", type="docx")
+        fecha_dict = st.date_input("Fecha de los dictámenes individuales", date.today())
+        # Va en la hoja de firmas del interno y del individual.
+        fecha_interno = st.date_input("Fecha del dictamen interno", date.today())
         prefijo = st.text_input("Prefijo del dictamen individual", "D")
         sufijo = st.text_input("Sufijo del dictamen individual", "-DFC/2026")
 
@@ -661,6 +668,12 @@ def filas_de_cadena():
     por_clave = {r["_id"]: r for _, r in vac.iterrows()}
     ficha = {r["rfc"]: r for _, r in pre.iterrows()}
     cadena, acumulado = [], {}
+    # Folio del dictamen individual: D01, D02… por lugar de prelación entre
+    # quienes ganaron horas (el mismo que usan el Word y el Excel de cierre).
+    lugares = {}
+    for a in estado()["asignaciones"]:
+        lugares[a["rfc"]] = min(lugares.get(a["rfc"], a["prelacion"]), a["prelacion"])
+    folio = {rfc: n for n, rfc in enumerate(sorted(lugares, key=lugares.get), 1)}
     for i, a in enumerate(estado()["asignaciones"], 1):
         v = por_clave.get(a["id_clave"])
         total_clave = int(v["_hrs"]) if v is not None else 0
@@ -689,6 +702,9 @@ def filas_de_cadena():
             "Acumulado en la clave": acumulado[a["id_clave"]],
             "Libres en la clave": total_clave - acumulado[a["id_clave"]],
             "Cubre el perfil (art. 13)": perfil,
+            "RFC del sustituido": v["_rfc_sust"] if v is not None else "",
+            "Puntaje": "" if vacio(a["puntaje"]) else a["puntaje"],
+            "Dictamen individual": "%s%02d%s" % (prefijo, folio[a["rfc"]], sufijo),
         })
     return cadena
 
@@ -1548,35 +1564,45 @@ def excel_de(dataframes):
     return buf.getvalue()
 
 
-def bloques_por_convocatoria():
-    """Un bloque por convocatoria para los dictámenes estatal e interno."""
+def bloques_por_convocatoria(desiertas=False):
+    """Un bloque por convocatoria para los dictámenes estatal e interno.
+
+    Las convocatorias con ganadores van en la plantilla «asignada» y las que
+    nadie tomó en la «desierta»: desiertas=True devuelve solo esas.
+    Los nombres de campo son los de las plantillas de la Comisión ({{CAMPO}});
+    no importa si están en mayúsculas o minúsculas."""
     bloques = []
     for conv in dict.fromkeys(vac["_conv"]):
         sub = vac[vac["_conv"] == conv]
         base = sub.iloc[0]
         ganadores = [a for a in estado()["asignaciones"] if a["convocatoria"] == conv]
-        motivo, sustituido = base["_motivo"], base["_sustituido"]
+        if bool(ganadores) == desiertas:
+            continue
         valores = {
             "CONVOCATORIA": conv,
+            # «derivado de la {{MOTIVO}} de {{NOMBRE_BAJA}}»
+            "MOTIVO": (base["_motivo"] or "baja").lower(),
+            "NOMBRE_BAJA": base["_sustituido"],
+            "RFC_BAJA": base["_rfc_sust"],
+            # «la plaza de HORAS DE {{CATEGORIA}}»
+            "CATEGORIA": " Y ".join(dict.fromkeys(corto(c) for c in sub["_cat"])),
+            "CLAVE_PRESUPUESTAL": ", ".join(sub["_clave"]),
+            "CCT": ", ".join(dict.fromkeys(c for c in sub["_cct"] if c)),
+            "FECHA_DICTAMEN_INTERNO": fecha_interno.strftime("%d/%m/%Y"),
+            # Campos de plantillas anteriores, por si se vuelve a usar alguna.
             "Fecha convocatoria": fecha_conv,
-            "Motivo": ("la %s de %s" % (motivo, sustituido)) if motivo
-                      else ("el %s" % sustituido),
-            "RFC sustituido": base["_rfc_sust"],
             "Plaza": "%d %s" % (int(sub["_hrs"].sum()), base["_cat"]),
-            "Clave": ", ".join(sub["_clave"]),
             "Escuela": base["_escuela"],
-            "CCT": base["_cct"],
             "Leyenda": "" if ganadores else LEYENDA_DESIERTA,
         }
         filas = [{
-            "N": str(i), "Nombre": g["nombre"], "RFC": g["rfc"],
-            "Categoría actual": corto(g["categoria_actual"]),
-            "Clave actual": g["clave_actual"],
-            # Antes aquí se repetían las horas asignadas; van las que ya tenía.
-            "Hrs actuales": "" if g["horas_actuales"] is None else str(g["horas_actuales"]),
-            "Categoría asignada": corto(g["categoria"]),
-            "Clave asignada": g["clave"], "Hrs asignadas": str(g["hrs"]),
-            "Puntaje": "" if vacio(g["puntaje"]) else g["puntaje"],
+            "N": str(i), "NOMBRE": g["nombre"], "RFC": g["rfc"],
+            "CATEGORIA_ACTUAL": corto(g["categoria_actual"]),
+            "CLAVE_ACTUAL": g["clave_actual"],
+            "HRS_ACTUALES": "" if g["horas_actuales"] is None else str(g["horas_actuales"]),
+            "CATEGORIA_ASIGNADA": corto(g["categoria"]),
+            "CLAVE_ASIGNADA": g["clave"], "HRS_ASIGNADAS": str(g["hrs"]),
+            "PUNTAJE": "" if vacio(g["puntaje"]) else "%.2f" % g["puntaje"],
         } for i, g in enumerate(ganadores, 1)]
         bloques.append((valores, {"N": filas}))
     return bloques
@@ -1609,22 +1635,30 @@ def bloques_por_asesor():
         suma = horas_por_categoria(asigs)
         actuales = ("" if primera["horas_actuales"] is None
                     else str(primera["horas_actuales"]))
-        filas = [{"Categoría actual": corto(primera["categoria_actual"]),
-                  "Horas actuales": actuales,
-                  "Categoría asignada": corto(cat), "Horas asignadas": str(hrs)}
+        # La tabla del dictamen escribe las categorías completas: «HORAS DE TITULAR B».
+        filas = [{"CATEGORIA_ACTUAL": "HORAS DE " + corto(primera["categoria_actual"]),
+                  "HORAS_ACTUALES": actuales,
+                  "CATEGORIA_ASIGNADA": "HORAS DE " + corto(cat),
+                  "HORAS_ASIGNADAS": str(hrs)}
                  for cat, hrs in suma.items()]
+        # Centro de trabajo de las claves que ganó (sale de la vacancia).
+        cct_de = dict(zip(vac["_id"], vac["_cct"]))
+        ccts = [cct_de.get(a["id_clave"], "") for a in asigs]
         valores = {
-            "Dictamen": "%s%02d%s" % (prefijo, n, sufijo),
-            "Asesor": primera["nombre"],
-            "Convocatorias": nucleo.enlistar(sorted({a["convocatoria"] for a in asigs})),
-            "Puntaje": "" if vacio(primera["puntaje"]) else "%.2f" % primera["puntaje"],
-            "Día": str(fecha_dict.day),
-            "Mes": MESES[fecha_dict.month - 1],
-            "Año": str(fecha_dict.year),
+            "DICTAMEN": "%s%02d%s" % (prefijo, n, sufijo),
+            "NOMBRE": primera["nombre"],
+            "CONVOCATORIAS": nucleo.enlistar(sorted({a["convocatoria"] for a in asigs})),
+            "CCT": ", ".join(dict.fromkeys(c for c in ccts if c)),
+            "PUNTAJE": "" if vacio(primera["puntaje"]) else "%.2f" % primera["puntaje"],
+            "DIA": str(fecha_dict.day),
+            "MES": MESES[fecha_dict.month - 1],
+            "ANIO": str(fecha_dict.year),
+            "FECHA_DICTAMEN_INTERNO": "%d de %s de %d" % (
+                fecha_interno.day, MESES[fecha_interno.month - 1], fecha_interno.year),
             "Fecha convocatoria": fecha_conv,
             "Nota": LEYENDA_RENUNCIA if rfc in estado()["renuncias"] else "",
         }
-        bloques.append((valores, {"Categoría actual": filas}))
+        bloques.append((valores, {"CATEGORIA_ACTUAL": filas}))
     return bloques
 
 
@@ -1759,13 +1793,18 @@ with t_sal:
         st.divider()
         st.subheader("Dictámenes")
         MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        desiertas = lambda: bloques_por_convocatoria(desiertas=True)
         for etiqueta, archivo, generador, nombre in (
-                ("Word · dictamen estatal", f_est, bloques_por_convocatoria,
-                 "dictamen_estatal"),
-                ("Word · dictamen interno", f_int, bloques_por_convocatoria,
-                 "dictamen_interno"),
-                ("Word · dictámenes individuales", f_ind, bloques_por_asesor,
-                 "dictamenes_individuales")):
+                ("Word · individuales", f_ind, bloques_por_asesor,
+                 "dictamenes_individuales"),
+                ("Word · estatal, asignadas", f_est, bloques_por_convocatoria,
+                 "dictamen_estatal_asignadas"),
+                ("Word · estatal, desiertas", f_est_d, desiertas,
+                 "dictamen_estatal_desiertas"),
+                ("Word · interno, asignadas", f_int, bloques_por_convocatoria,
+                 "dictamen_interno_asignadas"),
+                ("Word · interno, desiertas", f_int_d, desiertas,
+                 "dictamen_interno_desiertas")):
             if archivo is None:
                 st.caption("%s — falta cargar su plantilla en la barra lateral."
                            % etiqueta)
@@ -1774,7 +1813,17 @@ with t_sal:
             if not bloques:
                 st.caption("%s — todavía no hay nada que dictaminar." % etiqueta)
                 continue
-            datos, faltantes = docx_merge.generar(archivo.getvalue(), bloques)
+            try:
+                datos, faltantes = docx_merge.generar(archivo.getvalue(), bloques)
+            except ValueError as e:
+                st.error("%s — %s." % (etiqueta, e))
+                continue
             st.download_button(etiqueta, datos, "%s_%s.docx" % (nombre, anio), MIME)
             if faltantes:
-                st.caption("Marcadores sin dato: " + ", ".join(sorted(faltantes)))
+                st.warning("%s — campos de la plantilla que la app no conoce y "
+                           "quedaron sin llenar: %s" % (etiqueta, ", ".join(sorted(faltantes))))
+            vacios = sorted({k for v, _ in bloques for k, x in v.items()
+                             if k.isupper() and not str(x).strip()})
+            if vacios:
+                st.warning("%s — sin dato en la vacancia o la prelación: %s"
+                           % (etiqueta, ", ".join(vacios)))

@@ -25,33 +25,41 @@ def escapar_xml(texto):
     return (str(texto).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
 
 
-# <<Marcador>> aparece escapado en el XML y Word puede partirlo en varios <w:t>;
-# por eso el patrón tolera etiquetas en medio.
-PATRON = re.compile(r"&lt;&lt;((?:[^<&]|<[^>]*>|&(?!lt;|gt;))*?)&gt;&gt;")
+# Se aceptan las dos formas de marcar un campo en la plantilla:
+#   <<Marcador>>  aparece escapado en el XML (&lt;&lt;…&gt;&gt;)
+#   {{CAMPO}}     la que usan las plantillas de la Comisión
+# Word puede partir cualquiera de las dos en varios pedazos de texto, incluso
+# entre las dos llaves, cuando el corrector o un cambio de formato toca el
+# campo; por eso el patrón tolera etiquetas en medio.
+PATRON = re.compile(
+    r"&lt;&lt;((?:[^<&]|<[^>]*>|&(?!lt;|gt;))*?)&gt;&gt;"
+    r"|\{(?:<[^>]*>)*\{((?:[^{}<]|<[^>]*>)*?)\}(?:<[^>]*>)*\}")
+
+
+def nombre_de(m):
+    bruto = m.group(1) if m.group(1) is not None else m.group(2)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", bruto)).strip()
 
 
 def sustituir(xml, valores, faltantes=None):
     def reemplazo(m):
-        bruto = m.group(1)
-        nombre = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", bruto)).strip()
+        nombre = nombre_de(m)
         clave = next((k for k in valores if k.lower() == nombre.lower()), None)
         if clave is None:
             if faltantes is not None:
                 faltantes.add(nombre)
             return m.group(0)                 # se deja visible para que se note
         valor = escapar_xml(valores[clave])
-        if "<" not in bruto:
-            return valor
-        # Marcador partido: el valor entra en el primer trozo de texto y los
-        # demás se vacían, sin tocar las etiquetas para no romper el XML.
-        puesto = [False]
-        piezas = []
-        for pieza in re.split(r"(<[^>]*>)", bruto):
+        # El valor entra en el primer trozo de texto y los demás se vacían,
+        # conservando TODAS las etiquetas del tramo para no romper el XML,
+        # también las que quedaron entre las dos llaves.
+        puesto, piezas = False, []
+        for pieza in re.split(r"(<[^>]*>)", m.group(0)):
             if pieza.startswith("<"):
                 piezas.append(pieza)
-            elif not puesto[0]:
+            elif pieza and not puesto:
                 piezas.append(valor)
-                puesto[0] = True
+                puesto = True
         return "".join(piezas)
 
     return PATRON.sub(reemplazo, xml)
@@ -65,8 +73,10 @@ def repetir_filas(xml, anclas):
     las convocatorias desiertas, donde la tabla de ganadores no lleva renglones).
     """
     for ancla, registros in anclas.items():
-        marca = "&lt;&lt;%s&gt;&gt;" % ancla
-        i = xml.find(marca)
+        # Se busca con el mismo patrón que los campos, para encontrar el ancla
+        # aunque esté escrita como {{CAMPO}} o Word la haya partido.
+        i = next((m.start() for m in PATRON.finditer(xml)
+                  if nombre_de(m).lower() == ancla.lower()), -1)
         if i == -1:
             continue
         ini = max(xml.rfind("<w:tr ", 0, i), xml.rfind("<w:tr>", 0, i))
@@ -159,6 +169,12 @@ def generar(plantilla_bytes, bloques, paginas_por_bloque=True):
     ini = documento.index("<w:body>") + len("<w:body>")
     fin = documento.rindex("<w:sectPr")
     cabecera, cuerpo, cola = documento[:ini], documento[ini:fin], documento[fin:]
+
+    # Una plantilla sin ningún campo saldría idéntica en cada bloque, sin un
+    # solo dato. Mejor detenerse y decirlo que entregar un Word "lleno" vacío.
+    if not PATRON.search(cuerpo):
+        raise ValueError("la plantilla no trae ningún campo {{CAMPO}} ni <<Campo>>: "
+                         "parece un documento ya lleno, no una plantilla")
 
     # Cada bloque en su propia sección: el pie reinicia la numeración de página.
     sectpr = cola[:cola.index("</w:sectPr>") + len("</w:sectPr>")]
