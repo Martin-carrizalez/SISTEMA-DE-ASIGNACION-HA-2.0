@@ -1641,14 +1641,22 @@ def bloques_por_asesor():
                   "CATEGORIA_ASIGNADA": "HORAS DE " + corto(cat),
                   "HORAS_ASIGNADAS": str(hrs)}
                  for cat, hrs in suma.items()]
-        # Centro de trabajo de las claves que ganó (sale de la vacancia).
+        # Centro de trabajo de las claves que ganó (sale de la vacancia). Si ganó
+        # en convocatorias de dos centros (p. ej. la DFC y el Centro Estatal),
+        # salen los dos y la frase pasa a plural.
         cct_de = dict(zip(vac["_id"], vac["_cct"]))
-        ccts = [cct_de.get(a["id_clave"], "") for a in asigs]
+        ccts = list(dict.fromkeys(c for c in (cct_de.get(a["id_clave"], "")
+                                              for a in asigs) if c))
+        centro = ("de los centros de trabajo de clave %s" % nucleo.enlistar(ccts)
+                  if len(ccts) > 1 else
+                  "del centro de trabajo de clave %s" % (ccts[0] if ccts else ""))
         valores = {
             "DICTAMEN": "%s%02d%s" % (prefijo, n, sufijo),
             "NOMBRE": primera["nombre"],
             "CONVOCATORIAS": nucleo.enlistar(sorted({a["convocatoria"] for a in asigs})),
-            "CCT": ", ".join(dict.fromkeys(c for c in ccts if c)),
+            "CCT": nucleo.enlistar(ccts),
+            # «, {{CENTRO_DE_TRABAJO}} y con fundamento…» en singular o plural.
+            "CENTRO_DE_TRABAJO": centro if ccts else "",
             "PUNTAJE": "" if vacio(primera["puntaje"]) else "%.2f" % primera["puntaje"],
             "DIA": str(fecha_dict.day),
             "MES": MESES[fecha_dict.month - 1],
