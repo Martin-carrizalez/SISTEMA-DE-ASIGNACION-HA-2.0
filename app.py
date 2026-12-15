@@ -913,11 +913,17 @@ def lista_de_asignadas(filtro=None, titulo="Asignado hasta ahora", marca="a"):
 # ---------------------------------------------------------------------------
 
 def asesor_en_turno():
-    """El RFC que se está atendiendo. Si no hay, el primer lugar con cupo que
-    no se haya cerrado todavía."""
+    """El RFC que se está atendiendo.
+
+    Solo se respeta un turno elegido a mano EN ESTA SESIÓN (Anterior,
+    Siguiente, la lista o al cerrar un turno). Al entrar de nuevo o reiniciar
+    la app, el turno es siempre el primer lugar de la prelación que sigue
+    abierto y con cupo. Antes se recordaba el último turno guardado en el Sheet
+    y, si ese turno venía de una prelación mal ordenada, se quedaba pegado."""
     rfcs = list(pre["rfc"])
-    actual = estado().get("rfc_actual")
+    actual = st.session_state.get("turno_manual")
     if actual in rfcs:
+        estado()["rfc_actual"] = actual
         return actual
     for _, r in pre.iterrows():
         if r["rfc"] not in estado()["atendidos"] and cupo(r)[0] > 0:
@@ -961,15 +967,15 @@ def mesa_por_asesor():
 
     c1, c2, c3 = st.columns([1, 4, 1])
     if c1.button("⬅ Anterior", disabled=(i == 0), **ANCHO):
-        estado()["rfc_actual"] = rfcs[i - 1]
+        estado()["rfc_actual"] = st.session_state["turno_manual"] = rfcs[i - 1]
         st.rerun()
     elegido = c2.selectbox("Asesor en turno", rfcs, index=i, format_func=etiqueta,
                            label_visibility="collapsed")
     if elegido != rfc:
-        estado()["rfc_actual"] = elegido
+        estado()["rfc_actual"] = st.session_state["turno_manual"] = elegido
         st.rerun()
     if c3.button("Siguiente ➔", disabled=(i >= len(rfcs) - 1), **ANCHO):
-        estado()["rfc_actual"] = rfcs[i + 1]
+        estado()["rfc_actual"] = st.session_state["turno_manual"] = rfcs[i + 1]
         st.rerun()
 
     p = pre.iloc[i]
@@ -1030,7 +1036,7 @@ def mesa_por_asesor():
                 "Detalle": "sin tomar horas" if not lleva else ""})
             sig = siguiente_pendiente(p["rfc"])
             if sig is not None:
-                estado()["rfc_actual"] = sig["rfc"]
+                estado()["rfc_actual"] = st.session_state["turno_manual"] = sig["rfc"]
                 avisar("Turno cerrado. Ahora en pantalla: lugar %d."
                        % int(sig["prelacion"]))
             else:
@@ -1398,8 +1404,8 @@ with t_prel:
         st.caption("Este es el orden que trae el archivo de prelación "
                    "(columna «Lugar»). La app no lo reordena.")
     else:
-        st.warning("La columna «Lugar» no viene completa (ver el aviso de arriba). "
-                   "La lista sigue el orden del archivo; nunca se reordena por puntaje.")
+        st.caption("Este es el orden de los renglones del archivo de prelación. "
+                   "La app no lo reordena.")
 
     filas = []
     for _, r in pre.iterrows():
@@ -1640,12 +1646,26 @@ def bloques_por_asesor():
         suma = horas_por_categoria(asigs)
         actuales = ("" if primera["horas_actuales"] is None
                     else str(primera["horas_actuales"]))
+        # Lo que tiene HOY va una sola vez. Solo si de origen ostenta 2 o más
+        # categorías ('Titular B 13 · Titular C 2') sale un renglón por cada
+        # una, siempre que ese desglose sume lo mismo que sus horas actuales
+        # (si se corrigieron a mano, el desglose ya no es confiable).
+        desglose = nucleo.categorias_de(primera.get("ostenta"))
+        if len(desglose) > 1 and (primera["horas_actuales"] is None or
+                                  sum(h for _, h in desglose) == float(primera["horas_actuales"])):
+            tiene = [("HORAS DE " + c, "%g" % h) for c, h in desglose]
+        else:
+            cat_hoy = corto(primera["categoria_actual"])
+            tiene = [("HORAS DE " + cat_hoy if cat_hoy != "—" else "", actuales)]
+        gana = [("HORAS DE " + corto(cat), str(hrs)) for cat, hrs in suma.items()]
         # La tabla del dictamen escribe las categorías completas: «HORAS DE TITULAR B».
-        filas = [{"CATEGORIA_ACTUAL": "HORAS DE " + corto(primera["categoria_actual"]),
-                  "HORAS_ACTUALES": actuales,
-                  "CATEGORIA_ASIGNADA": "HORAS DE " + corto(cat),
-                  "HORAS_ASIGNADAS": str(hrs)}
-                 for cat, hrs in suma.items()]
+        # Renglón i: lo que tiene (si hay) junto a lo que gana (si hay); el
+        # lado que se acaba antes queda en blanco.
+        filas = [{"CATEGORIA_ACTUAL": tiene[i][0] if i < len(tiene) else "",
+                  "HORAS_ACTUALES": tiene[i][1] if i < len(tiene) else "",
+                  "CATEGORIA_ASIGNADA": gana[i][0] if i < len(gana) else "",
+                  "HORAS_ASIGNADAS": gana[i][1] if i < len(gana) else ""}
+                 for i in range(max(len(tiene), len(gana)))]
         # Centro de trabajo de las claves que ganó (sale de la vacancia). Si ganó
         # en convocatorias de dos centros (p. ej. la DFC y el Centro Estatal),
         # salen los dos y la frase pasa a plural.

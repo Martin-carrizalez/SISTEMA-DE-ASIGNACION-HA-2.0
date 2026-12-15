@@ -115,6 +115,17 @@ def horas_de_categorias(texto):
     return float(sum(float(n) for n in re.findall(r"\d+(?:\.\d+)?", t)))
 
 
+def categorias_de(texto):
+    """Desglosa 'Categorías que ostenta' en (categoría, horas).
+
+    'Titular B 13 · Titular C 2' -> [('TITULAR B', 13.0), ('TITULAR C', 2.0)]
+    'Titular A 9' -> [('TITULAR A', 9.0)] ;  '' -> []
+    """
+    return [(re.sub(r"\s+", " ", c).strip().upper(), float(h))
+            for c, h in re.findall(r"([^\d·,;]+?)\s*(\d+(?:\.\d+)?)", limpiar(texto))
+            if c.strip()]
+
+
 def enlistar(xs, union="y"):
     xs = [x for x in xs if x]
     if not xs:
@@ -139,7 +150,11 @@ def _normaliza(nombre):
     Quita acentos, puntos y guiones para reconocer la columna aunque cambie
     la forma de escribirla entre un módulo y otro.
     """
-    t = unicodedata.normalize("NFKD", str(nombre))
+    # El CSV de la prelación empieza con un BOM invisible (\ufeff); al
+    # importarlo a Google se queda pegado a «Lugar» y la columna no se
+    # reconocía. Se quitan ese y los demás caracteres invisibles.
+    t = re.sub("[\ufeff\u200b\u200c\u200d\u2060\xa0]", " ", str(nombre))
+    t = unicodedata.normalize("NFKD", t)
     t = "".join(c for c in t if not unicodedata.combining(c))
     t = t.lower().replace(".", " ").replace("_", " ").replace("-", " ")
     return re.sub(r"\s+", " ", t).strip()
@@ -359,9 +374,6 @@ def cargar_prelacion(contenido, nombre=""):
     repetidos = sorted({int(l) for l in validos if validos.count(l) > 1})
     sin_lugar = [n for n, l in zip(p["nombre"], p["lugar"]) if vacio(l)]
     del_archivo = c_lugar is not None and not sin_lugar and not repetidos
-    if c_lugar is None:
-        avisos.append("El archivo no trae columna «Lugar»: se respeta el orden "
-                      "de sus renglones.")
     if c_lugar is not None and sin_lugar:
         avisos.append("Sin número en «Lugar» (quedaron al final de la lista): "
                       + "; ".join(sin_lugar[:8]) + ("…" if len(sin_lugar) > 8 else ""))
