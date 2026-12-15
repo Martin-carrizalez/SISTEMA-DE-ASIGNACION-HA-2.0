@@ -22,6 +22,7 @@ import base64
 import io
 import json
 import pathlib
+import re
 from datetime import date
 
 import pandas as pd
@@ -1637,6 +1638,18 @@ def horas_por_categoria(asigs):
     return suma
 
 
+def numeros_de_convocatoria(convocatorias):
+    """'IN-53-Dirección de Formación Continua/2026' -> '53'.
+
+    Ordenadas de menor a mayor y en lista: '03, 20 y 53'. Si alguna no trae
+    el formato IN-NN, se deja su nombre completo para no perderla."""
+    numeros = {}
+    for c in convocatorias:
+        m = re.match(r"\s*IN\s*-?\s*(\d+)", c or "", re.I)
+        numeros[m.group(1) if m else c] = int(m.group(1)) if m else float("inf")
+    return nucleo.enlistar(sorted(numeros, key=lambda k: (numeros[k], k)))
+
+
 def bloques_por_asesor():
     """Un bloque por asesor que ganó horas, numerado D01, D02… en prelación."""
     bloques = []
@@ -1678,7 +1691,9 @@ def bloques_por_asesor():
         valores = {
             "DICTAMEN": "%s%02d%s" % (prefijo, n, sufijo),
             "NOMBRE": primera["nombre"],
-            "CONVOCATORIAS": nucleo.enlistar(sorted({a["convocatoria"] for a in asigs})),
+            # Solo el número, como en los dictámenes de 2025: «03, 20 y 53».
+            # Con el nombre completo, 8 convocatorias no caben en el párrafo.
+            "CONVOCATORIAS": numeros_de_convocatoria(a["convocatoria"] for a in asigs),
             "CCT": nucleo.enlistar(ccts),
             # «, {{CENTRO_DE_TRABAJO}} y con fundamento…» en singular o plural.
             "CENTRO_DE_TRABAJO": centro if ccts else "",
