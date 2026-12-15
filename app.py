@@ -29,6 +29,7 @@ import streamlit as st
 
 import docx_merge
 import nucleo
+import sheets
 from nucleo import TOPE_PROCESO, TOPE_TOTAL, entero, vacio
 
 st.set_page_config(page_title="Asignación de horas · DFC", layout="wide")
@@ -237,6 +238,169 @@ def _prelacion(contenido, nombre):
 
 
 # ---------------------------------------------------------------------------
+# Respaldo y bitácora en Google Sheets (opcional)
+# ---------------------------------------------------------------------------
+# Si no hay secrets configurados, la app trabaja exactamente igual que antes:
+# en memoria, con el respaldo JSON manual. Nada de esto detiene la mesa.
+
+def _config_google():
+    """Lo que hay en Settings -> Secrets. None si no está configurado, y
+    entonces la app trabaja como siempre: con archivos y respaldo JSON.
+
+        sheet_id           la hoja donde se escriben avance, bitácora y cadena
+        sheet_id_datos     opcional: si la vacancia y la prelación viven en
+                           otra hoja; si no se pone, se leen de la misma
+        pestana_vacancia   opcional, por defecto «vacancia»
+        pestana_prelacion  opcional, por defecto «prelacion» (con o sin acento)
+    """
+    try:
+        cred = st.secrets.get("gcp_service_account")
+        principal = str(st.secrets.get("sheet_id", "")).strip()
+        datos = str(st.secrets.get("sheet_id_datos", "")).strip() or principal
+        p_vac = str(st.secrets.get("pestana_vacancia", "")).strip() or "vacancia"
+        p_pre = str(st.secrets.get("pestana_prelacion", "")).strip() or "prelacion"
+    except Exception:
+        return None
+    if not cred or not principal:
+        return None
+    return {"cred": cred, "principal": principal, "datos": datos,
+            "p_vac": p_vac, "p_pre": p_pre}
+
+
+@st.cache_resource(show_spinner=False)
+def _libro(sheet_id):
+    """Abre una hoja de cálculo una sola vez por proceso.
+
+    Si falla LANZA la excepción en vez de devolver el error: Streamlit no
+    guarda en caché lo que lanza, así que al siguiente clic se reintenta. Si
+    se devolviera el error, quedaría guardado y el respaldo se apagaría hasta
+    el próximo reinicio del servidor por un tropiezo de red de un segundo."""
+    return sheets.abrir(_config_google()["cred"], sheet_id)
+
+
+def _enlace():
+    """(enlace, problema) de la hoja donde se escribe."""
+    cfg = _config_google()
+    if cfg is None:
+        return None, ""
+    try:
+        return _libro(cfg["principal"]), ""
+    except Exception as e:
+        return None, str(e)[:200]
+
+
+def enlace():
+    return _enlace()[0]
+
+
+# --- Vacancia y prelación leídas del Sheet ----------------------------------
+
+@st.cache_data(ttl=300, show_spinner="Leyendo vacancia y prelación de Google…")
+def _leer_de_google(sheet_id, p_vac, p_pre):
+    """Lee las dos pestañas y las devuelve como .xlsx en memoria, para que las
+    interprete exactamente el mismo código que lee los archivos subidos: no
+    hay dos maneras de entender las columnas. Se vuelve a leer cada 5 minutos
+    o al oprimir «Volver a leer de Google»."""
+    libro = _libro(sheet_id)
+    vac = _a_xlsx(libro.leer_pestana(p_vac), p_vac)
+    pre = _a_xlsx(libro.leer_pestana(p_pre), p_pre)
+    return vac, pre
+
+
+def _a_xlsx(filas, nombre):
+    utiles = [f for f in filas if any(str(c).strip() for c in f)]
+    if len(utiles) < 2:
+        raise ValueError("la pestaña «%s» está vacía o solo trae encabezados" % nombre)
+    enc = [str(c).strip() for c in utiles[0]]
+    cuerpo = [list(f) + [""] * (len(enc) - len(f)) for f in utiles[1:]]
+    buf = io.BytesIO()
+    pd.DataFrame([f[:len(enc)] for f in cuerpo], columns=enc).to_excel(buf, index=False)
+    return buf.getvalue()
+
+
+@st.cache_resource(show_spinner=False)
+def _ultima_lectura():
+    """La última lectura buena, por si Google no responde a media mesa: así la
+    pantalla del operador no se vacía de repente pidiéndole archivos."""
+    return {}
+
+
+def datos_de_google():
+    """((bytes_vacancia, bytes_prelacion), aviso).
+    (None, "") si no hay Sheets configurado; (None, motivo) si falló y no hay
+    copia previa; (datos, aviso) si se usó la última copia buena."""
+    cfg = _config_google()
+    if cfg is None:
+        return None, ""
+    llave = (cfg["datos"], cfg["p_vac"], cfg["p_pre"])
+    try:
+        par = _leer_de_google(*llave)
+        _ultima_lectura()[llave] = (par, sheets.ahora()[:16])
+        return par, ""
+    except Exception as e:
+        guardada = _ultima_lectura().get(llave)
+        if guardada:
+            return guardada[0], ("Google no respondió; se usa la copia leída el %s."
+                                 % guardada[1])
+        return None, str(e)[:200]
+
+
+# Cada ejecución del archivo es un movimiento: aquí se juntan los tropiezos
+# de ese movimiento, para no borrar el aviso de la bitácora cuando el avance
+# sí se guardó. Si algo no quedó registrado, el operador tiene que saberlo.
+_TROPIEZOS = []
+
+
+def _marcar_respaldo(error=""):
+    """El aviso vive en la sesión y no en una variable del módulo: Streamlit
+    vuelve a ejecutar este archivo completo en cada interacción, así que una
+    variable de módulo se borraría antes de que a nadie le diera tiempo de
+    leerla."""
+    st.session_state["fallo_respaldo"] = error
+
+
+def fallo_respaldo():
+    return st.session_state.get("fallo_respaldo", "")
+
+
+def respaldar():
+    """Guarda el avance y la cadena de asignación en la hoja. Si falla, se
+    anota el motivo y la mesa sigue: el trabajo nunca se detiene por Google."""
+    e = enlace()
+    if e is None:
+        return
+    est = estado()
+    try:
+        e.guardar_avance(st.session_state.get("clave_sesion") or "comision", {
+            "asignaciones": est["asignaciones"],
+            "renuncias": sorted(est["renuncias"]),
+            "capturas": est["capturas"],
+            "saltados": est["saltados"],
+            "atendidos": sorted(est["atendidos"]),
+            "rfc_actual": est.get("rfc_actual", ""),
+        })
+        e.volcar_asignaciones(filas_de_cadena())
+    except Exception as err:
+        _TROPIEZOS.append(str(err)[:200])
+    # Se decide hasta el final del movimiento, ya con la bitácora incluida.
+    _marcar_respaldo(_TROPIEZOS[0] if _TROPIEZOS else "")
+
+
+def anotar(accion, **campos):
+    """Un renglón en la bitácora, con fecha y hora. Solo crece."""
+    e = enlace()
+    if e is None:
+        return
+    try:
+        e.anotar(st.session_state.get("clave_sesion") or "comision",
+                 "administrador" if st.session_state.get("sesion") == "admin"
+                 else "operador", accion, campos)
+    except Exception as err:
+        _TROPIEZOS.append(str(err)[:200])
+        _marcar_respaldo(_TROPIEZOS[0])
+
+
+# ---------------------------------------------------------------------------
 # Estado de la sesión
 # ---------------------------------------------------------------------------
 
@@ -252,7 +416,15 @@ def _almacen():
 
 def estado():
     clave = st.session_state.get("clave_sesion") or "comision"
-    return _almacen().setdefault(clave, {
+    alm = _almacen()
+    if clave not in alm:
+        alm[clave] = _mesa_nueva()
+        _recuperar_de_la_hoja(clave, alm[clave])
+    return alm[clave]
+
+
+def _mesa_nueva():
+    return {
         "asignaciones": [],   # lista de asignaciones hechas
         "renuncias": set(),   # RFC de quien renuncia a horas de otras áreas
         "capturas": {},       # RFC -> {actuales, solicitadas, conserva}
@@ -260,7 +432,29 @@ def estado():
         "atendidos": set(),   # RFC cuyo turno ya se cerró (modo por asesor)
         "rfc_actual": "",     # a quién se está atendiendo (modo por asesor)
         "aviso": "",          # mensaje para mostrar una vez, después de recargar
-    })
+    }
+
+
+def _recuperar_de_la_hoja(clave, mesa):
+    """Si el servidor se reinició, el trabajo sigue en la hoja: se trae tal
+    como iba. Se hace una sola vez, al crear la mesa en memoria."""
+    e = enlace()
+    if e is None:
+        return
+    try:
+        d = e.leer_avance(clave)
+    except Exception as err:
+        _TROPIEZOS.append(str(err)[:200])
+        _marcar_respaldo(_TROPIEZOS[0])
+        return
+    if not d:
+        return
+    mesa["asignaciones"] = d.get("asignaciones", [])
+    mesa["renuncias"] = set(d.get("renuncias", []))
+    mesa["capturas"] = d.get("capturas", {})
+    mesa["saltados"] = d.get("saltados", {})
+    mesa["atendidos"] = set(d.get("atendidos", []))
+    mesa["rfc_actual"] = d.get("rfc_actual", "")
 
 
 def asignado_rfc(rfc):
@@ -273,6 +467,7 @@ def asignado_clave(id_clave):
 
 def avisar(texto):
     estado()["aviso"] = texto
+    respaldar()
     st.rerun()
 
 
@@ -331,9 +526,26 @@ es_admin = st.session_state["sesion"] == "admin"
 
 with st.sidebar:
     logotipo()
-    st.header("Archivos")
-    f_vac = st.file_uploader("Vacancia", type=["xlsx", "csv"])
-    f_pre = st.file_uploader("Prelación", type=["xlsx", "csv"])
+    # Con Google configurado, la vacancia y la prelación se leen solas y el
+    # operador no sube nada. Los cargadores solo aparecen si no hay Google o
+    # si falló sin una copia previa: la mesa nunca se queda sin forma de operar.
+    st.header("Datos")
+    datos_google, aviso_google = datos_de_google()
+    f_vac = f_pre = None
+    if datos_google:
+        st.caption("✓ Vacancia y prelación se leen de Google Sheets.")
+        if aviso_google:
+            st.caption("⚠ " + aviso_google)
+        if st.button("↻ Volver a leer de Google", **ANCHO):
+            _leer_de_google.clear()
+            anotar("volvió a leer vacancia y prelación de Google")
+            st.rerun()
+    else:
+        if aviso_google:
+            st.caption("⚠ No se pudieron leer de Google: %s. Mientras, "
+                       "cárgalos a mano." % aviso_google)
+        f_vac = st.file_uploader("Vacancia", type=["xlsx", "csv"])
+        f_pre = st.file_uploader("Prelación", type=["xlsx", "csv"])
 
     st.header("Sesión")
     st.text_input("Nombre de la sesión de trabajo", "comision", key="clave_sesion",
@@ -363,6 +575,15 @@ with st.sidebar:
         sufijo = st.text_input("Sufijo del dictamen individual", "-DFC/2026")
 
     st.divider()
+    if enlace() is None:
+        if _enlace()[1]:
+            st.caption("⚠ No se pudo abrir la hoja de respaldo: %s" % _enlace()[1])
+        else:
+            st.caption("Respaldo en Google: sin configurar")
+    elif fallo_respaldo():
+        st.caption("⚠ El último respaldo no se guardó: %s" % fallo_respaldo())
+    else:
+        st.caption("✓ Respaldo en Google activo")
     if es_admin:
         st.caption("Sesión de administrador")
     if st.button("Cerrar sesión", **ANCHO):
@@ -370,7 +591,11 @@ with st.sidebar:
             st.session_state.pop(k, None)
         st.rerun()
 
-if not (f_vac and f_pre):
+if datos_google:
+    (b_vac, b_pre), n_vac, n_pre = datos_google, "vacancia.xlsx", "prelacion.xlsx"
+elif f_vac and f_pre:
+    b_vac, b_pre, n_vac, n_pre = f_vac.getvalue(), f_pre.getvalue(), f_vac.name, f_pre.name
+else:
     st.markdown('<p class="titulo">Asignación de horas</p>'
                 '<p class="bajada">Vacancia, prelación y asignación del concurso cerrado.</p>',
                 unsafe_allow_html=True)
@@ -379,11 +604,16 @@ if not (f_vac and f_pre):
     st.stop()
 
 try:
-    vac = _vacancia(f_vac.getvalue(), f_vac.name, anio, formato_folio)
-    pre = _prelacion(f_pre.getvalue(), f_pre.name)
+    vac = _vacancia(b_vac, n_vac, anio, formato_folio)
+    pre = _prelacion(b_pre, n_pre)
 except ValueError as e:
     st.error(str(e))
     st.stop()
+
+# Lo guardado (de la memoria, del Sheet o de un respaldo) se ajusta a la
+# vacancia de hoy: si alguien movió renglones en el Sheet, cada asignación
+# sigue apuntando a SU clave. Lo que ya no existe se avisa, no se esconde.
+_huerfanas = nucleo.reconciliar(estado(), vac)
 
 st.markdown('<p class="titulo">Asignación de horas</p>'
             '<p class="bajada">Vacancia, prelación y asignación del concurso cerrado.</p>'
@@ -417,6 +647,50 @@ def cupo(persona, extra=0):
 
 def libres_de(id_clave, horas):
     return int(horas) - asignado_clave(id_clave)
+
+
+ESTADO_PERFIL = {"cumple": "Sí", "no": "NO CUBRE EL PERFIL",
+                 "falta": "sin años de titulación en el archivo",
+                 "?": "categoría fuera de la tabla del art. 13"}
+
+
+def filas_de_cadena():
+    """Un renglón por asignación, en el orden en que se hicieron, con el
+    acumulado y lo que quedó libre en cada clave. La usan el Excel de cierre
+    y la hoja de Google, para que las dos digan exactamente lo mismo."""
+    por_clave = {r["_id"]: r for _, r in vac.iterrows()}
+    ficha = {r["rfc"]: r for _, r in pre.iterrows()}
+    cadena, acumulado = [], {}
+    for i, a in enumerate(estado()["asignaciones"], 1):
+        v = por_clave.get(a["id_clave"])
+        total_clave = int(v["_hrs"]) if v is not None else 0
+        acumulado[a["id_clave"]] = acumulado.get(a["id_clave"], 0) + a["hrs"]
+        p = ficha.get(a["rfc"])
+        perfil = ("" if (p is None or v is None)
+                  else ESTADO_PERFIL[nucleo.cumple_formacion(
+                      p, v["_cat"], estado()["capturas"])[0]])
+        cadena.append({
+            "#": i,
+            "Convocatoria": a["convocatoria"],
+            "Vacante de": v["_sustituido"] if v is not None else "",
+            "Motivo de la baja": v["_motivo"] if v is not None else "",
+            "Escuela": v["_escuela"] if v is not None else "",
+            "CCT": v["_cct"] if v is not None else "",
+            "Clave": a["clave"],
+            "Categoría de la clave": corto(a["categoria"]),
+            "Horas de la clave": total_clave,
+            "Lugar": a["prelacion"],
+            "Asesor": a["nombre"],
+            "RFC": a["rfc"],
+            "Categoría que ostenta": corto(a["categoria_actual"]),
+            "Clave que ostenta": a["clave_actual"],
+            "Horas que tenía": a["horas_actuales"],
+            "Horas asignadas": a["hrs"],
+            "Acumulado en la clave": acumulado[a["id_clave"]],
+            "Libres en la clave": total_clave - acumulado[a["id_clave"]],
+            "Cubre el perfil (art. 13)": perfil,
+        })
+    return cadena
 
 
 def resumen_convocatorias():
@@ -489,6 +763,13 @@ def registrar(conv, fila_clave, persona, horas, extra_nota=""):
         "horas_actuales": None if vacio(actuales) else int(actuales),
         "ostenta": persona["ostenta"],
     })
+    anotar("asignó horas", **{
+        "Lugar": int(persona["prelacion"]), "Asesor": persona["nombre"],
+        "RFC": persona["rfc"], "Convocatoria": conv,
+        "Clave": fila_clave["_clave"], "Categoría": corto(fila_clave["_cat"]),
+        "Horas": int(horas), "Detalle": extra_nota.strip(" ()") or
+        nucleo.cumple_formacion(persona, fila_clave["_cat"],
+                                estado()["capturas"])[1]})
     avisar("Listo: %d horas para %s en la clave %s.%s"
            % (int(horas), persona["nombre"], fila_clave["_clave"], extra_nota))
 
@@ -523,6 +804,11 @@ def confirmar_quitar():
         fuera = estado()["asignaciones"].pop(i)
         estado()["atendidos"].discard(fuera["rfc"])
         st.session_state["confirmar_quitar"] = None
+        anotar("quitó horas", **{
+            "Lugar": fuera["prelacion"], "Asesor": fuera["nombre"],
+            "RFC": fuera["rfc"], "Convocatoria": fuera["convocatoria"],
+            "Clave": fuera["clave"], "Categoría": corto(fuera["categoria"]),
+            "Horas": fuera["hrs"]})
         avisar("Se devolvieron %d horas a la clave %s." % (fuera["hrs"], fuera["clave"]))
     if c2.button("No, dejarlo así", **ANCHO):
         st.session_state["confirmar_quitar"] = None
@@ -573,6 +859,13 @@ def editor_de_ficha(p, abierto=False):
             else:
                 estado()["renuncias"].discard(p["rfc"])
                 estado()["capturas"][p["rfc"]].pop("conserva", None)
+            anotar("capturó datos del expediente", **{
+                "Lugar": int(p["prelacion"]), "Asesor": p["nombre"],
+                "RFC": p["rfc"],
+                "Detalle": "horas hoy %d · solicitó %d · lic %s · mtr %s · doc %s%s"
+                % (n_act, n_sol, grados["anios_lic"], grados["anios_mae"],
+                   grados["anios_doc"],
+                   " · RENUNCIA, se queda con %d" % conserva if renuncia else "")})
             avisar("Datos actualizados.")
 
 
@@ -702,12 +995,18 @@ def mesa_por_asesor():
     if cerrado:
         if c1.button("Reabrir el turno de este asesor", **ANCHO):
             estado()["atendidos"].discard(p["rfc"])
+            anotar("reabrió el turno", **{"Lugar": int(p["prelacion"]),
+                                          "Asesor": p["nombre"], "RFC": p["rfc"]})
             avisar("Turno reabierto.")
     else:
         etq = ("Terminar su turno y llamar al siguiente ➔" if lleva
                else "No toma horas · pasar al siguiente ➔")
         if c1.button(etq, type="primary" if resta == 0 else "secondary", **ANCHO):
             estado()["atendidos"].add(p["rfc"])
+            anotar("cerró el turno", **{
+                "Lugar": int(p["prelacion"]), "Asesor": p["nombre"],
+                "RFC": p["rfc"], "Horas": lleva,
+                "Detalle": "sin tomar horas" if not lleva else ""})
             sig = siguiente_pendiente(p["rfc"])
             if sig is not None:
                 estado()["rfc_actual"] = sig["rfc"]
@@ -986,6 +1285,9 @@ def mesa_por_convocatoria():
     if c3.button("⏭  Pasar al siguiente de la lista", **ANCHO,
                  help="Úsalo cuando el asesor no acepta estas horas."):
         estado()["saltados"].setdefault(id_clave, []).append(p["rfc"])
+        anotar("pasó por alto", **{
+            "Lugar": int(p["prelacion"]), "Asesor": p["nombre"], "RFC": p["rfc"],
+            "Convocatoria": conv, "Clave": fila_clave["_clave"]})
         avisar("Se pasó por alto a %s en esta clave." % p["nombre"])
 
     saltados = estado()["saltados"].get(id_clave, [])
@@ -996,6 +1298,8 @@ def mesa_por_convocatoria():
                    + ", ".join(nombres.get(x, x) for x in saltados))
         if c2.button("↩ Deshacer el último", **ANCHO):
             estado()["saltados"][id_clave].pop()
+            anotar("deshizo un pase por alto", **{"Clave": fila_clave["_clave"],
+                                                  "Convocatoria": conv})
             avisar("Se regresó a la lista al último que se pasó por alto.")
 
     with st.expander("Asignar a otro asesor, fuera del orden de la prelación"):
@@ -1028,6 +1332,14 @@ def mesa_por_convocatoria():
 
 
 with t_asig:
+    if _huerfanas:
+        st.error("**%d asignación(es) guardada(s) apuntan a claves que ya no están "
+                 "en la vacancia:** %s. No se descuentan de ninguna clave. "
+                 "Revisa si se borró o se cambió ese renglón en el Sheet."
+                 % (len(_huerfanas), "; ".join(
+                     "%s · clave %s · %d hrs" % (h.get("convocatoria"), h.get("clave"),
+                                                 h.get("hrs", 0))
+                     for h in _huerfanas[:5])))
     if estado()["aviso"]:
         st.success(estado()["aviso"])
         estado()["aviso"] = ""
@@ -1316,11 +1628,6 @@ def bloques_por_asesor():
     return bloques
 
 
-ESTADO_PERFIL = {"cumple": "Sí", "no": "NO CUBRE EL PERFIL",
-                 "falta": "sin años de titulación en el archivo",
-                 "?": "categoría fuera de la tabla del art. 13"}
-
-
 def cadena_de_asignacion():
     """Las tres hojas del Excel de cierre.
 
@@ -1332,40 +1639,7 @@ def cadena_de_asignacion():
     2) Por convocatoria: lo que cierra el dictamen estatal y el interno.
     3) Por asesor: lo que cierra el dictamen individual, con su mismo folio.
     """
-    por_clave = {r["_id"]: r for _, r in vac.iterrows()}
-    ficha = {r["rfc"]: r for _, r in pre.iterrows()}
-
-    cadena, acumulado = [], {}
-    for i, a in enumerate(estado()["asignaciones"], 1):
-        v = por_clave.get(a["id_clave"])
-        total_clave = int(v["_hrs"]) if v is not None else 0
-        acumulado[a["id_clave"]] = acumulado.get(a["id_clave"], 0) + a["hrs"]
-        p = ficha.get(a["rfc"])
-        perfil = ("" if (p is None or v is None)
-                  else ESTADO_PERFIL[nucleo.cumple_formacion(
-                      p, v["_cat"], estado()["capturas"])[0]])
-        cadena.append({
-            "#": i,
-            "Convocatoria": a["convocatoria"],
-            "Vacante de": v["_sustituido"] if v is not None else "",
-            "Motivo de la baja": v["_motivo"] if v is not None else "",
-            "Escuela": v["_escuela"] if v is not None else "",
-            "CCT": v["_cct"] if v is not None else "",
-            "Clave": a["clave"],
-            "Categoría de la clave": corto(a["categoria"]),
-            "Horas de la clave": total_clave,
-            "Lugar": a["prelacion"],
-            "Asesor": a["nombre"],
-            "RFC": a["rfc"],
-            "Categoría que ostenta": corto(a["categoria_actual"]),
-            "Clave que ostenta": a["clave_actual"],
-            "Horas que tenía": a["horas_actuales"],
-            "Horas asignadas": a["hrs"],
-            "Acumulado en la clave": acumulado[a["id_clave"]],
-            "Libres en la clave": total_clave - acumulado[a["id_clave"]],
-            "Cubre el perfil (art. 13)": perfil,
-        })
-
+    cadena = filas_de_cadena()
     convocatorias = []
     for conv in dict.fromkeys(vac["_conv"]):
         sub = vac[vac["_conv"] == conv]
@@ -1477,7 +1751,9 @@ with t_sal:
         # Respaldos de la versión anterior guardaban 'base_manual'.
         for rfc, v in (datos.get("base_manual") or {}).items():
             estado()["capturas"].setdefault(rfc, {})["actuales"] = float(v)
-        st.rerun()
+        anotar("restauró un respaldo",
+               **{"Detalle": "%d asignaciones" % len(estado()["asignaciones"])})
+        avisar("Respaldo restaurado.")
 
     if es_admin:
         st.divider()

@@ -236,7 +236,19 @@ def cargar_vacancia(contenido, nombre, anio, formato_folio=""):
     df["_cat"] = df[c_cat]
     df["_hrs"] = df[c_hrs].map(lambda v: int(numero(v, 0)))
     df["_hrs_col"] = c_hrs          # cómo se llama esa columna en el archivo original
-    df["_id"] = ["C%03d" % i for i in range(len(df))]   # un renglón = una clave
+    # Identificador de cada clave que NO depende de la posición del renglón.
+    # Con la vacancia en un Sheet que cualquiera puede editar, insertar o mover
+    # un renglón es fácil; si el identificador fuera la posición (como antes,
+    # C000, C001…), al reanudar las asignaciones guardadas apuntarían a otra
+    # clave y la app calcularía mal las horas libres. Se usa el folio tal como
+    # viene en el archivo (antes de corregir el año) más la clave, y un número
+    # por si esa misma clave aparece dos veces en la misma convocatoria.
+    vistos, ids = {}, []
+    for folio, clave in zip(df["_folio_origen"], df[c_clave]):
+        base = "%s|%s" % (folio, clave)
+        vistos[base] = vistos.get(base, 0) + 1
+        ids.append("%s|%d" % (base, vistos[base]))
+    df["_id"] = ids
 
     # Datos de la vacante que piden los dictámenes. Si el archivo no los trae,
     # quedan en blanco y el marcador se nota en el Word.
@@ -496,3 +508,66 @@ def tope_48_lo_limita(persona, capturas=None, renuncias=None):
     if vacio(actuales):
         return False
     return TOPE_TOTAL - actuales < TOPE_PROCESO
+
+
+# ---------------------------------------------------------------------------
+# Reanudar: que lo guardado apunte a las claves de la vacancia de hoy
+# ---------------------------------------------------------------------------
+
+_POSICIONAL = re.compile(r"^C(\d{3,})$")
+
+
+def reconciliar(mesa, vac):
+    """Ajusta, en su lugar, lo guardado de una mesa a la vacancia cargada.
+
+    Cubre tres casos que al reanudar harían calcular mal en silencio:
+      · un respaldo de la versión anterior, cuyos identificadores eran la
+        posición del renglón (C000, C001…);
+      · una vacancia a la que se le insertaron, borraron o movieron renglones;
+      · un cambio de año o de formato de folio entre una sesión y otra.
+
+    Cada asignación guarda el texto de su convocatoria y su clave, así que se
+    puede volver a encontrar. Lo que no se encuentra se devuelve como
+    "huérfano" para que la app lo diga en pantalla.
+
+    Los "pasados por alto" no guardan texto, solo el identificador. Si son del
+    formato viejo, se traducen por posición SOLO cuando todas las asignaciones
+    viejas confirmaron que la vacancia no se movió; si no, se descartan: es
+    preferible que alguien vuelva a aparecer en su turno a que se le salte por
+    error, que sería brincarse la prelación.
+    """
+    ids = set(vac["_id"])
+    renglones = list(zip(vac["_id"], vac["_conv"], vac["_clave"]))
+    por_texto = {}
+    for _id, conv, clave in renglones:
+        por_texto.setdefault((conv, clave), []).append(_id)
+
+    huerfanas = []
+    posicion_confiable = True
+    for a in mesa.get("asignaciones", []):
+        actual = a.get("id_clave")
+        if actual in ids:
+            continue
+        m = _POSICIONAL.match(str(actual or ""))
+        if m:
+            i = int(m.group(1))
+            if (i < len(renglones) and renglones[i][1] == a.get("convocatoria")
+                    and renglones[i][2] == a.get("clave")):
+                a["id_clave"] = renglones[i][0]
+                continue
+            posicion_confiable = False
+        candidatos = por_texto.get((a.get("convocatoria"), a.get("clave")), [])
+        if candidatos:
+            a["id_clave"] = candidatos[0]
+        else:
+            huerfanas.append(a)
+
+    saltados = mesa.get("saltados", {})
+    for k in list(saltados):
+        if k in ids:
+            continue
+        m = _POSICIONAL.match(str(k))
+        lista = saltados.pop(k)
+        if m and posicion_confiable and int(m.group(1)) < len(renglones):
+            saltados.setdefault(renglones[int(m.group(1))][0], []).extend(lista)
+    return huerfanas
