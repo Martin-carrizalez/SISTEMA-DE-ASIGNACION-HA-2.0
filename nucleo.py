@@ -12,8 +12,8 @@ QUÉ SE ARREGLÓ, Y POR QUÉ ESTABA MAL
     lugar 1 es Titular B, los siete Titular C se le brincaban encima y el
     selector lo mostraba en la posición 8.
     Ahora el archivo manda: si trae "Lugar", ese es el orden y no se recalcula
-    nada. Solo si el archivo no trae "Lugar" se ordena por puntaje de mayor a
-    menor, nunca por categoría.
+    nada. Si "Lugar" viene incompleto o no viene, manda el orden de los
+    renglones del archivo. Nunca por puntaje ni por categoría.
 """
 
 import io
@@ -33,6 +33,9 @@ VACIOS = ("", "nan", "none", "n/a", "na", "#n/a", "-", "--", "s/d", "sd",
           "sin dato", "null")
 
 # Columnas de la prelación que son números y que pueden venir vacías.
+# «29/05/2026», «2026-05-29 00:00:00», «29-05-26»: una fecha donde va un número.
+PARECE_FECHA = re.compile(r"^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}")
+
 NUMERICAS = ("lugar", "horas_actuales", "horas_solicitadas", "puntaje",
              "anios_lic", "anios_mae", "anios_doc")
 
@@ -290,11 +293,17 @@ def cargar_prelacion(contenido, nombre=""):
     c_doc = columna(df, "anos de doctorado", "anos doctorado", "anos de doc")
     c_tit = columna(df, "titulos y anos", "titulos")
 
-    gente = []
+    gente, fechas = [], []
     for i, (_, r) in enumerate(df.iterrows()):
         nom = limpiar(r.get(c_nom))
         if not nom:
             continue
+        # Google Sheets, según la configuración regional de la hoja, convierte
+        # un 29.5 pegado o importado de CSV en la fecha 29/05. Ese dato ya no
+        # es confiable: no se usa y se avisa quién y en qué columna.
+        for col in (c_pun, c_act, c_sol, c_lic, c_mae, c_doc, c_lugar):
+            if col and PARECE_FECHA.match(limpiar(r.get(col))):
+                fechas.append("%s de %s (%s)" % (col, nom, limpiar(r.get(col))[:10]))
 
         ostenta = limpiar(r.get(c_ost)) if c_ost else ""
         actuales = numero(r.get(c_act)) if c_act else None
@@ -327,6 +336,7 @@ def cargar_prelacion(contenido, nombre=""):
             "titulos": limpiar(r.get(c_tit)) if c_tit else "",
             "con_grados": bool(c_lic or c_mae or c_doc),
             "con_puntaje": bool(c_pun),
+            "_fila": i,               # posición en el archivo / pestaña
         })
 
     if not gente:
@@ -338,24 +348,39 @@ def cargar_prelacion(contenido, nombre=""):
         p[c] = pd.Series([None if vacio(v) else float(v) for v in p[c]],
                          index=p.index, dtype=object)
 
-    # EL ORDEN. Si el archivo trae 'Lugar' completo y sin repetidos, ese es el
-    # orden y aquí no se recalcula nada: ya lo resolvió la dictaminación.
-    del_archivo = (c_lugar is not None
-                   and all(not vacio(v) for v in p["lugar"])
-                   and p["lugar"].is_unique)
-    if del_archivo:
-        p = p.sort_values("lugar")
-    else:
-        # Sin 'Lugar': de mayor a menor puntaje y quien no trae puntaje al
-        # final. Nunca por categoría, que es lo que rompía el orden.
-        p["_sin"] = [vacio(v) for v in p["puntaje"]]
-        p["_pun"] = [(-v if not vacio(v) else 0.0) for v in p["puntaje"]]
-        p = p.sort_values(["_sin", "_pun"]).drop(columns=["_sin", "_pun"])
+    # EL ORDEN. Manda el archivo, nunca el puntaje (un puntaje que Google volvió
+    # fecha valía 46171 y se iba hasta arriba).
+    # · 'Lugar' completo y sin repetidos: ese es el orden, tal cual.
+    # · 'Lugar' con huecos o repetidos: los que sí traen lugar van en su lugar,
+    #   los que no, al final, y entre iguales manda el renglón del archivo.
+    # · Sin columna 'Lugar': el orden de los renglones del archivo.
+    avisos = []
+    validos = [l for l in p["lugar"] if not vacio(l)]
+    repetidos = sorted({int(l) for l in validos if validos.count(l) > 1})
+    sin_lugar = [n for n, l in zip(p["nombre"], p["lugar"]) if vacio(l)]
+    del_archivo = c_lugar is not None and not sin_lugar and not repetidos
+    if c_lugar is None:
+        avisos.append("El archivo no trae columna «Lugar»: se respeta el orden "
+                      "de sus renglones.")
+    if c_lugar is not None and sin_lugar:
+        avisos.append("Sin número en «Lugar» (quedaron al final de la lista): "
+                      + "; ".join(sin_lugar[:8]) + ("…" if len(sin_lugar) > 8 else ""))
+    if repetidos:
+        avisos.append("Lugar repetido: " + ", ".join(map(str, repetidos[:8])))
+    if fechas:
+        avisos.append("Google convirtió en fecha estos datos y no se usan: "
+                      + "; ".join(fechas[:8]) + ("…" if len(fechas) > 8 else ""))
+
+    p["_lugar"] = [float(l) if not vacio(l) else float("inf") for l in p["lugar"]]
+    p = (p.sort_values(["_lugar", "_fila"]) if c_lugar is not None
+         else p.sort_values("_fila")).drop(columns=["_lugar", "_fila"])
 
     p = p.reset_index(drop=True)
     p["orden_del_archivo"] = del_archivo
     p["prelacion"] = [int(l) if del_archivo else i + 1
                       for i, l in enumerate(p["lugar"])]
+    # Viaja con la tabla (también por la caché de Streamlit) para mostrarse.
+    p.attrs["avisos"] = avisos
     return p
 
 

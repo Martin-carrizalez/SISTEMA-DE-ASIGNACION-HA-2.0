@@ -103,7 +103,10 @@ class Enlace(object):
         # Los números se piden SIN formato. Con formato llegan según el idioma
         # de la hoja: en una configurada con coma decimal, un puntaje de 93.2
         # llegaría como "93,2" y se leería como 932.
-        return h.get_all_values(value_render_option="UNFORMATTED_VALUE")
+        # Y las fechas como texto («29/05/2026»): si Google convirtió un 29.5 en
+        # fecha, sin esto llegaría como el número 46171 y pasaría por puntaje.
+        return h.get_all_values(value_render_option="UNFORMATTED_VALUE",
+                                date_time_render_option="FORMATTED_STRING")
 
     # -- avance: un renglón por mesa, se sobrescribe --------------------
     def guardar_avance(self, mesa, datos):

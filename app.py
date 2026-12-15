@@ -627,6 +627,11 @@ st.markdown('<p class="titulo">Asignación de horas</p>'
             '<div class="proceso">Incremento de horas %s</div>' % anio,
             unsafe_allow_html=True)
 
+# Lo que no cuadra en la prelación se dice arriba, antes de asignar a nadie.
+if pre.attrs.get("avisos"):
+    st.error("**Revisa la pestaña de prelación antes de asignar.**\n\n"
+             + "\n\n".join("· " + a for a in pre.attrs["avisos"]))
+
 def _faltan_datos(fila):
     cap = estado()["capturas"].get(fila["rfc"], {})
     return (("actuales" not in cap or "solicitadas" not in cap)
@@ -1393,8 +1398,8 @@ with t_prel:
         st.caption("Este es el orden que trae el archivo de prelación "
                    "(columna «Lugar»). La app no lo reordena.")
     else:
-        st.warning("El archivo no trae la columna «Lugar», así que la lista se "
-                   "ordenó por puntaje de mayor a menor. Verifícala antes de asignar.")
+        st.warning("La columna «Lugar» no viene completa (ver el aviso de arriba). "
+                   "La lista sigue el orden del archivo; nunca se reordena por puntaje.")
 
     filas = []
     for _, r in pre.iterrows():
