@@ -667,6 +667,32 @@ ESTADO_PERFIL = {"cumple": "Sí", "no": "NO CUBRE EL PERFIL",
                  "?": "categoría fuera de la tabla del art. 13"}
 
 
+def al_dia(asignaciones):
+    """Las asignaciones con los datos de origen del asesor como están HOY.
+
+    Al asignar se guarda una foto de su categoría, horas actuales, plaza y
+    puntaje. Si después se completan en la pestaña de prelación (o se capturan
+    en la app), los dictámenes, el Excel y la hoja de Google deben usar lo
+    nuevo, no la foto vacía. Si el asesor ya no está en la prelación, se deja
+    la foto tal cual."""
+    ficha = dict(zip(pre["rfc"], pre.to_dict("records")))
+    salida = []
+    for a in asignaciones:
+        b, p = dict(a), ficha.get(a["rfc"])
+        if p is not None:
+            for campo, origen in (("categoria_actual", "categoria"), ("ostenta", "ostenta"),
+                                  ("clave_actual", "plaza"), ("puntaje", "puntaje"),
+                                  ("nombre", "nombre")):
+                if not vacio(p.get(origen)):
+                    b[campo] = p[origen]
+            actuales = nucleo.datos_efectivos(p, estado()["capturas"],
+                                              estado()["renuncias"])[0]
+            if not vacio(actuales):
+                b["horas_actuales"] = int(actuales)
+        salida.append(b)
+    return salida
+
+
 def filas_de_cadena():
     """Un renglón por asignación, en el orden en que se hicieron, con el
     acumulado y lo que quedó libre en cada clave. La usan el Excel de cierre
@@ -680,7 +706,7 @@ def filas_de_cadena():
     for a in estado()["asignaciones"]:
         lugares[a["rfc"]] = min(lugares.get(a["rfc"], a["prelacion"]), a["prelacion"])
     folio = {rfc: n for n, rfc in enumerate(sorted(lugares, key=lugares.get), 1)}
-    for i, a in enumerate(estado()["asignaciones"], 1):
+    for i, a in enumerate(al_dia(estado()["asignaciones"]), 1):
         v = por_clave.get(a["id_clave"])
         total_clave = int(v["_hrs"]) if v is not None else 0
         acumulado[a["id_clave"]] = acumulado.get(a["id_clave"], 0) + a["hrs"]
@@ -1587,7 +1613,7 @@ def bloques_por_convocatoria(desiertas=False):
     for conv in dict.fromkeys(vac["_conv"]):
         sub = vac[vac["_conv"] == conv]
         base = sub.iloc[0]
-        ganadores = [a for a in estado()["asignaciones"] if a["convocatoria"] == conv]
+        ganadores = [a for a in al_dia(estado()["asignaciones"]) if a["convocatoria"] == conv]
         if bool(ganadores) == desiertas:
             continue
         valores = {
@@ -1609,7 +1635,8 @@ def bloques_por_convocatoria(desiertas=False):
         }
         filas = [{
             "N": str(i), "NOMBRE": g["nombre"], "RFC": g["rfc"],
-            "CATEGORIA_ACTUAL": corto(g["categoria_actual"]),
+            "CATEGORIA_ACTUAL": (corto(g["categoria_actual"]) if not vacio(g["categoria_actual"])
+                                 else (nucleo.categorias_de(g.get("ostenta")) or [("",)])[0][0]),
             "CLAVE_ACTUAL": g["clave_actual"],
             "HRS_ACTUALES": "" if g["horas_actuales"] is None else str(g["horas_actuales"]),
             "CATEGORIA_ASIGNADA": corto(g["categoria"]),
@@ -1625,7 +1652,7 @@ def asesores_con_horas():
     numeran los dictámenes individuales: por lugar de prelación. Lo usan el
     Word y el Excel de cierre, para que el folio D01, D02… sea el mismo."""
     por_rfc = {}
-    for a in estado()["asignaciones"]:
+    for a in al_dia(estado()["asignaciones"]):
         por_rfc.setdefault(a["rfc"], []).append(a)
     orden = sorted(por_rfc, key=lambda r: min(a["prelacion"] for a in por_rfc[r]))
     return [(n, rfc, por_rfc[rfc]) for n, rfc in enumerate(orden, 1)]
@@ -1664,11 +1691,14 @@ def bloques_por_asesor():
         # una, siempre que ese desglose sume lo mismo que sus horas actuales
         # (si se corrigieron a mano, el desglose ya no es confiable).
         desglose = nucleo.categorias_de(primera.get("ostenta"))
-        if len(desglose) > 1 and (primera["horas_actuales"] is None or
-                                  sum(h for _, h in desglose) == float(primera["horas_actuales"])):
+        cuadra = desglose and (primera["horas_actuales"] is None or
+                               sum(h for _, h in desglose) == float(primera["horas_actuales"]))
+        cat_hoy = corto(primera["categoria_actual"])
+        if cat_hoy == "—" and desglose:
+            cat_hoy = desglose[0][0]          # sin «Categoría mayor»: la de origen
+        if cuadra:
             tiene = [("HORAS DE " + c, "%g" % h) for c, h in desglose]
         else:
-            cat_hoy = corto(primera["categoria_actual"])
             tiene = [("HORAS DE " + cat_hoy if cat_hoy != "—" else "", actuales)]
         gana = [("HORAS DE " + corto(cat), str(hrs)) for cat, hrs in suma.items()]
         # La tabla del dictamen escribe las categorías completas: «HORAS DE TITULAR B».
@@ -1875,3 +1905,18 @@ with t_sal:
             if vacios:
                 st.warning("%s — sin dato en la vacancia o la prelación: %s"
                            % (etiqueta, ", ".join(vacios)))
+            # Quién sale sin categoría actual en su tabla: se completa en la
+            # pestaña de prelación («Categoría mayor» o «Categorías que ostenta»)
+            # y luego «Volver a leer de Google».
+            # En el individual solo el 1er renglón lleva la categoría actual (los
+            # demás van en blanco a propósito); en estatal/interno, cada renglón.
+            sin_cat = []
+            for v, anclas in bloques:
+                for ancla, filas in anclas.items():
+                    revisar = filas[:1] if ancla == "CATEGORIA_ACTUAL" else filas
+                    sin_cat += [f.get("NOMBRE") or v.get("NOMBRE", "") for f in revisar
+                                if not str(f.get("CATEGORIA_ACTUAL", "x")).strip()]
+            sin_cat = list(dict.fromkeys(sin_cat))
+            if sin_cat:
+                st.warning("%s — sin categoría actual en la prelación: %s"
+                           % (etiqueta, "; ".join(sin_cat)))
